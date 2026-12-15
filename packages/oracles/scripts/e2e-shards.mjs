@@ -631,7 +631,7 @@ export const shards = {
     `random seed: a run with eleven contexts`,
     `random seed: an ambiguous authored mutant`,
     `random seed: ordinary tests left out by default`,
-    `calibration: an owned mutant is reported as unowned`,
+    `calibration: an owned mutant is reported as uncovered`,
     `determinism: constructed history: a config fault in a run that owns nothing`,
     `determinism: constructed history: a declaration fault: apiLessTypescript`,
     `determinism: constructed history: a declaration fault: brokenVitest`,

@@ -16,7 +16,8 @@
  * ```ts
  * outcomeOf(ownerRejectsByLawOnAFixedSeed) // → `killed`
  * outcomeOf(ownerRejectsOnARandomSeedOnly) // → `random-only-kill`
- * outcomeOf(everyOwnerRunTimedOut) // → `timeout`
+ * outcomeOf(everyListedOwnerRunTimedOut) // → `timeout`
+ * outcomeOf(reachedOnlySurvivor) // → `uncovered`
  * ```
  *
  * Each production call's error, or a result whose required data cannot be
@@ -28,7 +29,11 @@
  *
  * For one mutant, with the owner files of its function:
  *
- * 1. No owner: `unowned`. A test that fails with no mutant active (a
+ * 1. No reachable owner: `uncovered`. A reached owner still earns a kill,
+ *    but a survivor is a gap only when at least one property lists its
+ *    function; otherwise it is `uncovered`. A reached-only mutant held by a
+ *    failing law remains an uncovered warning, and names that failed detection
+ *    without counting it as a kill. A test that fails with no mutant active (a
  *    failing law) judges nothing: it is left out per test, as a
  *    nondeterministic test is, its records leave the baseline, and the
  *    passing tests of its file still judge the mutants the file owns; an
@@ -37,7 +42,7 @@
  *    block of disposition G5, 2026-11-11, and of the v20 freeze's decision
  *    2, v21.2 R11, at the granularity of a test). A mutant with no passing
  *    owner test, that a failing law or a file that did not load holds, and
- *    that nothing kills, is `blocked`, a gap whose message names its
+ *    that nothing kills, is `blocked` when listed, a gap whose message names its
  *    owners' failing laws by file and test names, and its owner files that
  *    did not load, in report order. Laws 2 to 5 apply over the passing
  *    owner tests. No passing owner test reached it: `unreached`.
@@ -199,7 +204,7 @@
  *    totals, `oracle-gaps: legend <class>:` for each directive,
  *    `oracle-gaps: function` for each function's heading, `oracle-gaps:
  *    gap`, `oracle-gaps: baseline`, `oracle-gaps: blocked`, `oracle-gaps:
- *    note` (the provisional count, the unowned counts, the files left out,
+ *    note` (the provisional count, the uncovered counts, the files left out,
  *    and the results' path), and `oracle-gaps: done`; only the lines
  *    indented under a failing baseline file have none, and no line is
  *    blank.
@@ -235,14 +240,15 @@
  *    test's route; it never changes the class.
  *
  * Law 7 over the classified mutants: the summary lists every gap (every
- * class except `killed` and `unowned`, outside probe code) once under its
- * key, with its kind and line, every unowned mutant as a warning, and counts
+ * class except `killed` and `uncovered`, outside probe code) once under its
+ * key, with its kind and line, every uncovered mutant as a warning, and counts
  * that agree.
  *
  * Authored mutants (written by someone other than the oracle's author,
  * authored.mjs) follow laws 1 to 4 over every test of their owner files,
- * because their copy is not instrumented and records no reach: no owner is
- * `unowned`, and a `find` that does not apply is `does-not-apply`. A
+ * because their copy is not instrumented and records no reach: no reachable
+ * owner is `uncovered`, a reached-only survivor is also `uncovered`, and a
+ * `find` that does not apply is `does-not-apply`. A
  * survivor is `not-judged` when a deterministic owner test's observation
  * changed, and `not-observed` otherwise.
  *
@@ -629,6 +635,7 @@ const records = fc.record({
   mutants: fc.array(
     fc.record({
       owners: fc.array(fc.nat({ max: 2 }), { maxLength: 2 }),
+      listing: fc.constantFrom(`all`, `none`, `first`),
       line: fc.nat({ max: 1 }),
       // A `binary-swap` is a comparison (`>`, `>=`, `===`) or a logical
       // operator (`&&`); its evidence is a hint the framework may attach.
@@ -676,6 +683,7 @@ const records = fc.record({
   authored: fc.array(
     fc.record({
       owners: fc.array(fc.nat({ max: 2 }), { maxLength: 2 }),
+      listing: fc.constantFrom(`all`, `none`, `first`),
       line: fc.nat({ max: 1 }),
       applies: fc.constantFrom(true, true, true, false),
       intent: fc.constantFrom(...intents),
@@ -976,25 +984,43 @@ const operatorBlockers = (h, mi, owners) => {
           passingIn(h, fi) ? lawsOf(h, fi, reaches(fi)) : lawsOf(h, fi),
         )
 }
+const modelUncovered = (judged) => ({
+  ...judged,
+  detectedOutcome: judged.class ?? judged.outcome,
+  outcome: `uncovered`,
+})
 const modelBlocked = (h, judged, blocking) =>
   blocking.length === 0 || judged.outcome === `killed`
     ? judged
-    : {
-        outcome: `blocked`,
-        mention: blocking,
-        ownerFiles: judged.ownerFiles,
-      }
+    : judged.outcome === `uncovered`
+      ? { ...judged, failedBy: blocking }
+      : {
+          outcome: `blocked`,
+          mention: blocking,
+          ownerFiles: judged.ownerFiles,
+        }
+
+const listingIndices = (item, owners) =>
+  item.listing === `none`
+    ? []
+    : item.listing === `first`
+      ? [...owners].slice(0, 1)
+      : [...owners]
 
 function modelOutcome(h, mi) {
   const m = h.mutants[mi]
   const owners = new Set(
     m.owners.filter((fi) => fi < h.files.length && h.files[fi].oracle),
   )
-  if (owners.size === 0) return { outcome: `unowned` }
+  if (owners.size === 0) return { outcome: `uncovered` }
   const loaded = new Set([...owners].filter((fi) => loads(h, fi)))
+  const judged = judgedOutcome(h, mi, loaded)
+  const listed = new Set(listingIndices(m, owners))
   return modelBlocked(
     h,
-    judgedOutcome(h, mi, loaded),
+    judged.outcome === `killed` || listed.size > 0
+      ? judged
+      : modelUncovered(judged),
     operatorBlockers(h, mi, owners),
   )
 }
@@ -1153,14 +1179,18 @@ function modelAuthored(h, ai) {
       a.owners.filter((fi) => fi < h.files.length && h.files[fi].oracle),
     ),
   ].sort(byPath(h))
-  if (owners.length === 0) return { outcome: `unowned` }
+  if (owners.length === 0) return { outcome: `uncovered` }
+  const judged = judgedAuthored(
+    h,
+    ai,
+    owners.filter((fi) => loads(h, fi)),
+  )
+  const listed = new Set(listingIndices(a, owners))
   return modelBlocked(
     h,
-    judgedAuthored(
-      h,
-      ai,
-      owners.filter((fi) => loads(h, fi)),
-    ),
+    judged.outcome === `killed` || listed.size > 0
+      ? judged
+      : modelUncovered(judged),
     authoredBlockers(h, owners),
   )
 }
@@ -1444,7 +1474,8 @@ const failureText = (f) =>
 
 function model(h) {
   const operatorOutcomes = h.mutants.map((m, mi) => modelOutcome(h, mi))
-  const kindOfResult = (o) => o.class ?? o.outcome
+  const kindOfResult = (o) =>
+    o.outcome === `uncovered` ? `uncovered` : (o.class ?? o.outcome)
   const keyOf = (m, mi) => {
     const base = `src/x.ts#f${m.line}:${m.operator}:${m.anchor}`
     const before = h.mutants
@@ -1485,7 +1516,7 @@ function model(h) {
   }))
   const outcomes = [...operatorOutcomes, ...authoredOutcomes]
   const gapsOf = outcomes.filter(
-    (o) => !o.probe && ![`killed`, `unowned`].includes(kindOfResult(o)),
+    (o) => !o.probe && ![`killed`, `uncovered`].includes(kindOfResult(o)),
   )
   return {
     outcomes,
@@ -1499,8 +1530,8 @@ function model(h) {
         probe: outcomes.filter((o) => o.probe).length,
       },
       gaps: gapsOf.map((o) => o.key).sort(),
-      unowned: outcomes
-        .filter((o) => !o.probe && o.outcome === `unowned`)
+      uncovered: outcomes
+        .filter((o) => !o.probe && o.outcome === `uncovered`)
         .map((o) => o.key)
         .sort(),
       entries: gapsOf
@@ -2188,6 +2219,11 @@ async function classifyRecords(h, observe) {
         .filter((file) => oracleFiles.has(file)),
     )
     const passing = new Set([...owners].filter((file) => !leftOut.has(file)))
+    const listed = new Set(
+      listingIndices(h.mutants[mi], owners).map((file) =>
+        typeof file === `number` ? fileName(h, file) : file,
+      ),
+    )
     const targets = targetsOf(mutant, baseline, passing, oracleFiles)
     // The runner runs the owner files in the order the targets give them,
     // and stops at the first file that kills (check.mjs `runOwners`).
@@ -2204,10 +2240,46 @@ async function classifyRecords(h, observe) {
       ...mutant,
       oracleFiles: targets.oracleTargets,
       ...blockedOr(
-        judgeMutant(mutant, { owners, targets, units, baseline, mutants }),
+        judgeMutant(mutant, {
+          owners,
+          listed,
+          targets,
+          units,
+          baseline,
+          mutants,
+        }),
         blockersOf(owners, first, targets, baseline),
       ),
     }
+    if (
+      listed.size === 0 &&
+      owners.size > 0 &&
+      result.outcome === `uncovered` &&
+      result.detectedOutcome !== `unreached`
+    )
+      states.add(`a reached-only survivor is uncovered`)
+    if (listed.size === 0 && result.outcome === `killed`)
+      states.add(`a reached-only mutant is killed`)
+    if (listed.size > 0 && listed.size < owners.size) {
+      if (result.outcome === `killed`)
+        states.add(`a call-tree-only owner kills a mixed obligation`)
+      else if (result.outcome !== `uncovered`)
+        states.add(
+          `a mixed obligation stays a gap when only a call-tree owner reaches it`,
+        )
+    }
+    if (
+      listed.size === 0 &&
+      result.outcome === `uncovered` &&
+      result.failedBy?.length
+    )
+      states.add(`a reached-only failing law is retained on its warning`)
+    if (
+      listed.size === 0 &&
+      result.outcome === `uncovered` &&
+      result.detectedOutcome === `crashed`
+    )
+      states.add(`a reached-only crash is uncovered with evidence`)
     if (
       result.outcome === `killed` &&
       [...owners].some((file) => first.failed.has(file))
@@ -2397,7 +2469,7 @@ async function classifyRecords(h, observe) {
         `nondeterministic test`,
         reachingPlaces(h, mi, owners).filter((p) => p.t.flaky),
       )
-    if (needsOrdinary(result, targets))
+    if (needsOrdinary(result, targets, owners))
       result.testOutcome = judgeOrdinary(
         targets.testTargets.map((file) => unitOf(h, fileIndex(file), mi)),
       )
@@ -2431,8 +2503,11 @@ async function classifyRecords(h, observe) {
     ]
     const failing = owners.filter((fi) => leftOut.has(fileName(h, fi)))
     if (!a.applies) result.outcome = `does-not-apply`
-    else if (owners.length === 0) result.outcome = `unowned`
+    else if (owners.length === 0) result.outcome = `uncovered`
     else {
+      const listed = new Set(
+        listingIndices(a, owners).map((fi) => fileName(h, fi)),
+      )
       Object.assign(
         result,
         blockedOr(
@@ -2441,10 +2516,15 @@ async function classifyRecords(h, observe) {
               .filter((fi) => !failing.includes(fi))
               .map((fi) => unitOf(h, fi, MUTANTS + ai)),
             baseline,
+            listed,
           ),
           blockersOf(new Set(owners.map((fi) => fileName(h, fi))), first),
         ),
       )
+      if (listed.size === 0 && result.outcome === `uncovered`)
+        states.add(`a reached-only authored survivor is uncovered`)
+      if (listed.size === 0 && result.outcome === `killed`)
+        states.add(`a reached-only authored mutant is killed`)
       orderStates(h, states, `changed test`, placesOfKeys(h, result), owners)
       if (namesAFailingTest.has(result.outcome))
         orderStates(
@@ -2471,6 +2551,8 @@ async function classifyRecords(h, observe) {
     outcomes: results.map((r) => ({
       outcome: r.outcome,
       class: r.class,
+      detectedOutcome: r.detectedOutcome,
+      failedBy: r.failedBy,
       laws: r.laws && [...r.laws].sort(),
       testOutcome: r.testOutcome,
       // A timeout's detail is its cut (`outcomeOf`).
@@ -2510,9 +2592,9 @@ async function classifyRecords(h, observe) {
     printer?.baselineLines(baselineGiven, undefined, `win32`) ?? [],
   )
   for (const r of results) {
-    states.add(
-      r.authored ? `authored ${r.class ?? r.outcome}` : (r.class ?? r.outcome),
-    )
+    const reported =
+      r.outcome === `uncovered` ? `uncovered` : (r.class ?? r.outcome)
+    states.add(r.authored ? `authored ${reported}` : reported)
     if (r.testOutcome === `killed`) states.add(`ordinary killed`)
     if (r.class === `not-infected` && r.evidence)
       states.add(`not-infected with a boundary hint`)
@@ -2626,6 +2708,8 @@ function check(h, observations, expected) {
     JSON.stringify([
       o.outcome,
       o.class,
+      o.detectedOutcome ?? null,
+      o.failedBy ?? null,
       o.testOutcome ?? null,
       o.outcome === `timeout` ? o.detail : null,
     ])
@@ -2649,7 +2733,11 @@ function check(h, observations, expected) {
   // with no exit, carries the boundary sentence exactly when the mutant has
   // the hint, and names the run's data its kind is built from.
   const gapsOfModel = expected.outcomes.filter(
-    (o) => !o.probe && !['killed', 'unowned'].includes(o.class ?? o.outcome),
+    (o) =>
+      !o.probe &&
+      ![`killed`, `uncovered`].includes(
+        o.outcome === `uncovered` ? `uncovered` : (o.class ?? o.outcome),
+      ),
   )
   // Each operand text the messages printed, with the model value it stood
   // for (law 7).
@@ -2927,28 +3015,72 @@ function check(h, observations, expected) {
       `report`,
       { actual: text },
     )
-  // Unowned warnings: one line per function, with its count, so that they
+  // Uncovered warnings: one line per function, with its count, so that they
   // do not bury the gaps.
-  const unownedFns = new Map()
+  const uncoveredFns = new Map()
   for (const o of expected.outcomes)
-    if (!o.probe && o.outcome === `unowned`)
-      unownedFns.set(groupOf(o), (unownedFns.get(groupOf(o)) ?? 0) + 1)
-  const unownedLines = stdout
-    .split(`\n`)
-    .filter((line) => line.startsWith(`oracle-gaps: note unowned `))
-  const unownedText = (group, n) =>
-    `oracle-gaps: note unowned ${group}: ${n} ${n === 1 ? `mutant` : `mutants`}`
+    if (!o.probe && o.outcome === `uncovered`)
+      uncoveredFns.set(groupOf(o), (uncoveredFns.get(groupOf(o)) ?? 0) + 1)
+  const uncoveredTotal = [...uncoveredFns.values()].reduce(
+    (sum, count) => sum + count,
+    0,
+  )
+  const uncoveredSummary = `${uncoveredTotal} mutants are in code no oracle property lists and no reachable property kills (warnings).`
+  const uncoveredGuidance = `No oracle property lists this code, and no property that reaches it through a static call tree kills these mutants. This is uncovered design, not an enforcement gap. Decide whether to design its guarantees now; never narrow an \`owns\` list to remove a gap.`
+  const hasUncoveredSection = text.includes(`## Uncovered (warnings)`)
   if (
-    unownedLines.length !== unownedFns.size ||
-    [...unownedFns].some(
-      ([fn, n]) => !unownedLines.includes(unownedText(fn, n)),
+    text.includes(uncoveredSummary) !== uncoveredTotal > 0 ||
+    hasUncoveredSection !== uncoveredTotal > 0 ||
+    text.includes(uncoveredGuidance) !== uncoveredTotal > 0 ||
+    [...uncoveredFns].some(
+      ([group, count]) =>
+        !text.includes(
+          `### ${group}: ${count} ${count === 1 ? `mutant` : `mutants`}`,
+        ),
     )
   )
     return violation(
       `classified`,
-      `${unownedLines.length} unowned lines for ${unownedFns.size} functions with unowned mutants, or a wrong count`,
+      `summary.md does not include exactly the owed uncovered summary, guidance, and per-function counts`,
+      `report completeness`,
+      { actual: text, expected: [...uncoveredFns] },
+    )
+  const expectedFailedBy = expected.outcomes
+    .filter((o) => !o.probe && o.outcome === `uncovered` && o.failedBy?.length)
+    .map(
+      (o) =>
+        `  - Reached by failing laws (not kills): ${o.failedBy.join(`, `)}`,
+    )
+    .sort()
+  const actualFailedBy = text
+    .split(`\n`)
+    .filter((line) =>
+      line.startsWith(`  - Reached by failing laws (not kills): `),
+    )
+    .sort()
+  if (JSON.stringify(actualFailedBy) !== JSON.stringify(expectedFailedBy))
+    return violation(
+      `classified`,
+      `summary.md does not retain the owed failing-law evidence on uncovered warnings`,
+      `report completeness`,
+      { actual: actualFailedBy, expected: expectedFailedBy },
+    )
+  const uncoveredLines = stdout
+    .split(`\n`)
+    .filter((line) => line.startsWith(`oracle-gaps: note uncovered `))
+  const uncoveredText = (group, n) =>
+    `oracle-gaps: note uncovered ${group}: ${n} ${n === 1 ? `mutant` : `mutants`}`
+  if (
+    uncoveredLines.length !== uncoveredFns.size ||
+    [...uncoveredFns].some(
+      ([fn, n]) => !uncoveredLines.includes(uncoveredText(fn, n)),
+    )
+  )
+    return violation(
+      `classified`,
+      `${uncoveredLines.length} uncovered lines for ${uncoveredFns.size} functions with uncovered mutants, or a wrong count`,
       `stdout`,
-      { actual: unownedLines, expected: [...unownedFns] },
+      { actual: uncoveredLines, expected: [...uncoveredFns] },
     )
   // The kills-by-law section names one next step for a law that rejects no
   // mutant, and offers no exit.
@@ -3030,7 +3162,7 @@ function check(h, observations, expected) {
   if (JSON.stringify(got.summary) !== JSON.stringify(expected.summary))
     return violation(
       `classified`,
-      `the summary does not list exactly the owed gaps, unowned warnings, and counts`,
+      `the summary does not list exactly the owed gaps, uncovered warnings, and counts`,
       `report completeness`,
       { actual: got.summary, expected: expected.summary },
     )
@@ -3404,7 +3536,7 @@ const corruptStdout = (change) => (trace) => {
 const calibrations = [
   {
     name: `valid records throw instead of producing their report`,
-    history: { constructed: `an unowned mutant` },
+    history: { constructed: `an uncovered mutant` },
     law: `completion`,
     corrupt: (trace) => [
       ...trace,
@@ -3485,6 +3617,22 @@ const calibrations = [
     }),
   },
   {
+    name: `an uncovered warning omits its failing-law evidence`,
+    history: {
+      constructed: `a reached-only mutant whose law fails its baseline`,
+    },
+    law: `report completeness`,
+    corrupt: corrupt((v) => {
+      const line = v.summaryText
+        ?.split(`\n`)
+        .find((row) =>
+          row.startsWith(`  - Reached by failing laws (not kills): `),
+        )
+      if (line === undefined) return false
+      v.summaryText = v.summaryText.replace(`${line}\n`, ``)
+    }),
+  },
+  {
     name: `the stdout summary omits a gap`,
     law: `stdout`,
     corrupt: (trace) => {
@@ -3552,6 +3700,29 @@ const calibrations = [
     }),
   },
   {
+    name: `a reached-only survivor is reported as a gap`,
+    history: { constructed: `a reached-only survivor` },
+    law: `classification`,
+    corrupt: corrupt((v) => {
+      const o = v.outcomes.find((x) => x.outcome === `uncovered`)
+      if (!o) return false
+      o.outcome = `survived`
+      o.class = `not-observed`
+      o.detectedOutcome = undefined
+    }),
+  },
+  {
+    name: `a listed survivor is reported uncovered`,
+    history: { constructed: `an infected survivor that no observation shows` },
+    law: `classification`,
+    corrupt: corrupt((v) => {
+      const o = v.outcomes.find((x) => x.class === `not-observed`)
+      if (!o) return false
+      o.outcome = `uncovered`
+      o.detectedOutcome = `not-observed`
+    }),
+  },
+  {
     name: `the summary omits a gap`,
     law: `report completeness`,
     corrupt: corrupt((v) => {
@@ -3562,7 +3733,13 @@ const calibrations = [
 ]
 
 const required = [
-  `unowned`,
+  `uncovered`,
+  `a reached-only survivor is uncovered`,
+  `a reached-only mutant is killed`,
+  `a reached-only failing law is retained on its warning`,
+  `a reached-only crash is uncovered with evidence`,
+  `a call-tree-only owner kills a mixed obligation`,
+  `a mixed obligation stays a gap when only a call-tree owner reaches it`,
   `unreached`,
   // Block per law (2026-11-18): a failing law's file's passing laws judge,
   // and a mutant with no passing owner test is blocked by its owners'
@@ -3613,7 +3790,9 @@ const required = [
   `authored killed`,
   `authored random-only-kill`,
   `authored does-not-apply`,
-  `authored unowned`,
+  `authored uncovered`,
+  `a reached-only authored survivor is uncovered`,
+  `a reached-only authored mutant is killed`,
   `a gap line cut at 60 characters`,
   `a gap line of code on several lines`,
   `not-infected operands that String conflates`,
@@ -3721,6 +3900,7 @@ const single = (
     mutants: [
       {
         owners: [0],
+        listing: `all`,
         line: 0,
         operator: `delete-call`,
         original: `>`,
@@ -3734,6 +3914,7 @@ const single = (
     ],
     authored: authored.map((a) => ({
       owners: [0],
+      listing: `all`,
       line: 0,
       applies: true,
       intent: intents[0],
@@ -3778,7 +3959,60 @@ const twoOwners = (
   },
 })
 const constructed = [
-  single(`an unowned mutant`, [`unowned`], { mutant: { owners: [] } }),
+  single(`an uncovered mutant`, [`uncovered`], { mutant: { owners: [] } }),
+  single(
+    `a reached-only survivor`,
+    [`uncovered`, `a reached-only survivor is uncovered`],
+    {
+      mutant: { listing: `none` },
+    },
+  ),
+  single(
+    `a reached-only mutant a law kills`,
+    [`killed`, `a reached-only mutant is killed`],
+    {
+      mutant: { listing: `none` },
+      effect: { kind: `verdict` },
+    },
+  ),
+  single(
+    `a reached-only mutant whose law fails its baseline`,
+    [`uncovered`, `a reached-only failing law is retained on its warning`],
+    {
+      mutant: { listing: `none` },
+      baseline: `test`,
+    },
+  ),
+  single(
+    `a reached-only mutant whose production crashes`,
+    [`uncovered`, `a reached-only crash is uncovered with evidence`],
+    {
+      mutant: { listing: `none` },
+      effect: { kind: `crash` },
+    },
+  ),
+  twoOwners(
+    `a call-tree-only owner kills a mixed obligation`,
+    [`killed`, `a call-tree-only owner kills a mixed obligation`],
+    {
+      mutant: { listing: `first` },
+      test: { reaches: four(false) },
+      second: { reaches: four(true) },
+      effect: { kind: `verdict` },
+    },
+  ),
+  twoOwners(
+    `only a call-tree owner reaches a mixed obligation`,
+    [
+      `not-observed`,
+      `a mixed obligation stays a gap when only a call-tree owner reaches it`,
+    ],
+    {
+      mutant: { listing: `first` },
+      test: { reaches: four(false) },
+      second: { reaches: four(true) },
+    },
+  ),
   single(`an unreached mutant`, [`unreached`], {
     test: { reaches: four(false) },
   }),
@@ -4325,13 +4559,26 @@ const constructed = [
     authored: [{}],
   }),
   single(
+    `a reached-only authored survivor`,
+    [`authored uncovered`, `a reached-only authored survivor is uncovered`],
+    { authored: [{ listing: `none` }] },
+  ),
+  single(
+    `a reached-only authored mutant a law rejects`,
+    [`authored killed`, `a reached-only authored mutant is killed`],
+    {
+      effect: { kind: `verdict` },
+      authored: [{ listing: `none` }],
+    },
+  ),
+  single(
     `an authored mutant that does not apply`,
     [`authored does-not-apply`],
     {
       authored: [{ applies: false }],
     },
   ),
-  single(`an authored mutant with no owner`, [`authored unowned`], {
+  single(`an authored mutant with no owner`, [`authored uncovered`], {
     authored: [{ owners: [] }],
   }),
   // Law 8: code past the cut and across lines, and an intent past it.
@@ -4585,8 +4832,8 @@ oracleProperty({
   owns: ['oracle-gaps/classify.mjs', 'oracle-gaps/report.mjs'],
   id: `oracle-gaps.report-classify`,
   law: {
-    statement: `From the records of the runs that judged it, each mutant, operator or authored, gets the outcome the law assigns: kills only by law verdicts on reproducible routes, agreement-only, random-only, and unregistered kills, timeouts, crashes, framework and setup errors as gaps, survivors split into not-judged, indeterminate, extra-work, dead-code, outside-annotation, branch-never-taken, not-infected, not-observed, and not-distinguished, and ordinary tests for information only; a test whose property declares a work bound, whose work judges the mutant, and whose work (site evaluations, never time) passes the bound's ratio of its unmutated work reports a verdict under law work bound on its route, and a survivor whose work rose in such a test, with no changed observation, is extra-work, whose directive names that test, both counts, and the bound to declare that rejects it. Every gap has one directive message from its kind's fixed set, with no exit; a not-observed directive also directs a history where the mutated code computes something different, and a not-infected message never prints two different operand values alike. A message or list that names tests or files (a gap's Owners line, the files that failed with no mutant active, and the nondeterministic tests included) names them in report order, by test file path compared by code unit and within a file in the baseline's record order, whatever order the runner joined the baseline's files in, a mutant run wrote a file's records in, or the owners were declared in; an operator mutant's owner files run in that order, and a kill names laws of the first that kills. The summary lists every gap and unowned mutant once with consistent counts; the stdout summary and the streamed gap lines cover every gap once, each on one line with its code or intent cut at 60 characters, and the results keep the full text. Each failing oracle file's baseline replay command, read by a POSIX shell, runs exactly its first failing test under Vitest 4's and Vitest 5's name joins, and the whole file when no test failed.`,
-    authority: `The maintainer's gap-check decisions in design runs v11, v14, and v19 (2026-11-04 and 2026-11-05), as for oracle-gaps.report; the oracle rubric's outcome kinds (ORC-006); the frozen design's oracle over the checker's pure core (v19 P10, F4); the maintainer's few-seconds budget for an incremental test run (2026-11-05); the maintainer's findings F22 and the leftovers of #12 (2026-11-10); for the work law, the maintainer's decision of 2026-11-12 that a speed shortcut reported as not-observed is a gap CLI bug, and the design decided with it: a cost law, never an exit, judged by a deterministic count; for report order, the gap CLI's determinism requirement (oracle-gaps.report's determinism test and law 9, and the runner's "listed alike in every run") and the maintainer's decision of 2026-11-11 that the tests a report names depend on neither --contexts, worker timing, nor how owners are declared; Vitest's runner (@vitest/runner 4.1: -t is a regular expression matched against getTaskFullName, the suites' names and the test's joined by a space); POSIX.1-2017 Shell Command Language 2.2 and 2.6 for the replay's quoting.`,
+    statement: `From the records of the runs that judged it, each mutant, operator or authored, gets the outcome the law assigns: a law verdict on a reproducible route kills when any listing or call-tree owner produces it; a survivor is a gap only when a property lists its function, and otherwise is uncovered; a reached-only mutant held by a failing law remains uncovered and names that failed detection without counting it as a kill; agreement-only, random-only, and unregistered kills, timeouts, crashes, framework and setup errors in listed code are gaps; survivors in listed code split into not-judged, indeterminate, extra-work, dead-code, outside-annotation, branch-never-taken, not-infected, not-observed, and not-distinguished; and ordinary tests are information only. A test whose property declares a work bound, whose work judges the mutant, and whose work (site evaluations, never time) passes the bound's ratio of its unmutated work reports a verdict under law work bound on its route, and a survivor whose work rose in such a test, with no changed observation, is extra-work, whose directive names that test, both counts, and the bound to declare that rejects it. Every gap has one directive message from its kind's fixed set, with no exit; a not-observed directive also directs a history where the mutated code computes something different, and a not-infected message never prints two different operand values alike. A message or list that names tests or files (a gap's Owners line, the files that failed with no mutant active, the failing detections retained on uncovered warnings, and the nondeterministic tests included) names them in report order, by test file path compared by code unit and within a file in the baseline's record order, whatever order the runner joined the baseline's files in, a mutant run wrote a file's records in, or the owners were declared in; an operator mutant's owner files run in that order, and a kill names laws of the first that kills. The summary lists every gap and uncovered mutant once with consistent counts; the stdout summary and the streamed gap lines cover every gap once, each on one line with its code or intent cut at 60 characters, and the results keep the full text. Each failing oracle file's baseline replay command, read by a POSIX shell, runs exactly its first failing test under Vitest 4's and Vitest 5's name joins, and the whole file when no test failed.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: listing creates the obligation and the static call tree only earns credit; a kill by any listing or call-tree owner counts, while a survivor is a gap only when a property lists its function; a reached-only mutant held by a failing seed stays an uncovered warning, the failed seed never counts as a kill, and the warning retains that detection evidence. The maintainer's earlier gap-check decisions in design runs v11, v14, and v19 (2026-11-04 and 2026-11-05), as for oracle-gaps.report; the oracle rubric's outcome kinds (ORC-006); the frozen design's oracle over the checker's pure core (v19 P10, F4); the maintainer's few-seconds budget for an incremental test run (2026-11-05); the maintainer's findings F22 and the leftovers of #12 (2026-11-10); for the work law, the maintainer's decision of 2026-11-12 that a speed shortcut reported as not-observed is a gap CLI bug, and the design decided with it: a cost law, never an exit, judged by a deterministic count; for report order, the gap CLI's determinism requirement (oracle-gaps.report's determinism test and law 9, and the runner's "listed alike in every run") and the maintainer's decision of 2026-11-11 that the tests a report names depend on neither --contexts, worker timing, nor how owners are declared; Vitest's runner (@vitest/runner 4.1: -t is a regular expression matched against getTaskFullName, the suites' names and the test's joined by a space); POSIX.1-2017 Shell Command Language 2.2 and 2.6 for the replay's quoting.`,
     limits: `That real runs produce these records is oracle-gaps.report's, and so is a real replay. The driver encodes operands as capture-setup.mjs \`shown\` does, by a copy of it; long strings are told apart by a 32-bit digest; no symbol operand is generated, and two symbols of one description print alike. Only the runner's single-file path records a test's names, and only it feeds the baseline. Test names hold no backtick and no \` > \`, and names within a file are distinct; the replay's file argument is judged as text, not as Vitest's substring filter over every file. Authored intents hold no word that the exit law forbids, and an author is not shortened. Report order within a file is the baseline's record order: that a file whose tests run concurrently writes its records in one order is not judged, and a failing test is ordered within its file as the reporter lists it, which a run cut off by a hang takes from the records. The "Changed observations in" list is the changed tests' first three, and only its first is compared. A test that only a mutant run records is not generated. A file that does not load keeps its records here, which the runner drops, and the driver leaves it out of every target, as the runner does; a failing law keeps its records and its reach, as the runner keeps them. The refusal text and the summary's left-out list are not judged, only the list of failing files they print. A failing law is generated only as a whole test of a file whose baseline is test: a describe's failing hook, a failing law's leftover state, and how the runner selects the tests of a file that has failing laws are oracle-gaps.report's. Work arrives as counts: that the capture counts site evaluations, and which work it does not count, is oracle-gaps.report's; a test that reaches a site but did no work is generated, which no real run records; an authored mutant's copy counts no work, so the work law does not judge it.`,
   },
   histories: {

@@ -40,7 +40,8 @@ Keep test bodies and assertions out of the design brief.
      the code exactly.
    - A crash outside the comparison, a timeout, a setup failure, or an
      unreached edit is not a kill. Record which one it was, not a score.
-3. **Interrogate every survivor.** A survivor is a gap. Find which one of
+3. **Interrogate every survivor.** A survivor in code a property lists is a
+   gap; a reached-only survivor is uncovered design. Find which one of
    these it shows:
    - **A missing history:** no legal history reaches the mutated decision,
      or none reaches it under the condition where it matters. Name the history

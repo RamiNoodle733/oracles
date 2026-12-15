@@ -763,7 +763,9 @@ export interface OraclePropertyOptions<THistory, TExpected, TPlan = THistory> {
   /**
    * The production code this oracle owns: a source path relative to the
    * package (`src/x.ts`), or one of its functions (`src/x.ts#run`,
-   * `src/x.ts#Class.method`), whose static call tree it then owns. Every
+   * `src/x.ts#Class.method`). A file entry lists every function; a function
+   * entry lists it and functions defined in its text, and reaches its static
+   * call tree for kill credit without creating obligations there. Every
    * oracle owns code, so the list is required (Decision by Kyle Mathews
    * (GitHub KyleAMathews), 2026-12-09). The gap report reads it statically,
    * so it must be a non-empty literal list of literal strings; a missing or

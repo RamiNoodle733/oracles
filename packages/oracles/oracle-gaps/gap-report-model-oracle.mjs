@@ -38,9 +38,9 @@ const RUNES = `src/state.svelte.ts`
 // A module with a base class and a derived class, which only the static half
 // reads: no test loads it. See `derivedFile`.
 const DERIVED = `src/derived.ts`
-// The derived class's constructor, as the model names it: no oracle owns it.
+// The derived class's constructor, as the model names it: no oracle lists it.
 const DERIVED_FN = `Derived.constructor`
-// Its helper `nothing`, which no oracle owns either.
+// Its helper `nothing`, which no oracle lists either.
 const DERIVED_HELPER = `nothing`
 // The inputs a derived class is run with, each judged against the model.
 export const DERIVED_INPUTS = [0, 4, 9]
@@ -849,7 +849,7 @@ const drawn = fc.record({
     `nonLiteral`,
     `brokenOwner`,
     // `--source` also names a file outside the package, which the run
-    // refuses rather than report as unowned.
+    // refuses rather than report as uncovered.
     `outsideSource`,
     // The package's Vitest config defines `test.projects`, which the runner
     // cannot honor: each project has its own environment and setup files.
@@ -2214,7 +2214,7 @@ const witness = [
     tests: [judging(`b`, `fixed seed`, 1)],
   },
   {
-    id: `w_unowned`,
+    id: `w_uncovered`,
     owners: [],
     body: [push],
     tests: [judging(`a`, `fixed seed`, 1)],
@@ -2909,7 +2909,7 @@ const captureWitness = new Set([
   `w_ordinary`,
   `w_foreign`,
   `w_union`,
-  `w_unowned`,
+  `w_uncovered`,
   `w_assert`,
   `w_campaigns`,
   `w_soft`,
@@ -4927,6 +4927,45 @@ function ownersOf(plan) {
     ])
 }
 
+/** Each unit's listing owners: the files whose owns entries name it. */
+function listingOwnersOf(plan) {
+  const direct = new Map([
+    ...plan.functions.map((fn) => [fn.id, new Set(fn.owners)]),
+    ...(plan.data ?? []).map((data) => [data.id, new Set(data.owners)]),
+  ])
+  // A function entry lists every function lexically defined in its text.
+  // Static references outside that text remain reach-only.
+  for (const fn of plan.functions)
+    if (fn.id.includes(`>`)) {
+      let parent = fn.id.slice(0, fn.id.lastIndexOf(`>`))
+      while (parent) {
+        const inherited = direct.get(parent)
+        if (inherited)
+          direct.set(
+            fn.id,
+            new Set([...(direct.get(fn.id) ?? []), ...inherited]),
+          )
+        const split = parent.lastIndexOf(`>`)
+        if (split < 0) break
+        parent = parent.slice(0, split)
+      }
+    }
+  const inLibrary = new Set(
+    plan.functions.filter((fn) => fn.file !== SOURCE).map((fn) => fn.id),
+  )
+  return (id) =>
+    new Set([
+      ...(direct.get(id) ?? []),
+      ...(plan.wholeFile === `none` ||
+      inLibrary.has(id) ||
+      id === TOP_LOOP ||
+      id === DERIVED_FN ||
+      id === DERIVED_HELPER
+        ? []
+        : [plan.wholeFile]),
+    ])
+}
+
 /** One call of a function with at most one active mutation. */
 function interpret(plan, fnId, x, sites, active) {
   const trace = []
@@ -6064,7 +6103,7 @@ function refusal(plan) {
   )
     return { cause: plan.configPath, runtime: true }
   // A run with no oracle file, or with no owns entry, owns no selected
-  // source, so every mutant would read as unowned. The analysis refuses it
+  // source, so every mutant would read as uncovered. The analysis refuses it
   // (maintainer decision, 2026-11-10).
   if (plan.declaration === `neither`) return { cause: `no oracle file` }
   if (ownsNothing(plan)) return { cause: `owns any selected source` }
@@ -6420,6 +6459,7 @@ function model(plan) {
   if (refused) return { refused, configLines }
   const sites = sitesOf(plan)
   const owners = ownersOf(plan)
+  const listingOwners = listingOwnersOf(plan)
   // The oracle files that fail with no mutant active. A failing law judges
   // nothing, and the plan's tests are no failing law, so they judge in
   // every file that loads; a file that does not load runs no test.
@@ -6562,7 +6602,7 @@ function model(plan) {
     return holds ? `blocked` : kind
   }
   const kindOf = (site) => {
-    if (owners(site.fnId).size === 0) return `unowned`
+    if (owners(site.fnId).size === 0) return `uncovered`
     const tests = ownerTests(site.fnId)
     const reached = new Set()
     for (const t of tests)
@@ -6674,6 +6714,7 @@ function model(plan) {
     `not-distinguished`,
     `indeterminate`,
     `unreached`,
+    `uncovered`,
   ])
   // A timeout's cause (the backstop), and the built-in law of a kill that one
   // decided (`judge`).
@@ -6683,11 +6724,16 @@ function model(plan) {
     return detail
   }
   const mutants = sites.map((site) => {
-    const kind = site.probe
+    const judged = site.probe
       ? undefined
       : owners(site.fnId).size === 0
-        ? `unowned`
+        ? `uncovered`
         : blockedAt(site, kindOf(site))
+    const kind = site.probe
+      ? undefined
+      : judged === `killed` || listingOwners(site.fnId).size > 0
+        ? judged
+        : `uncovered`
     return {
       key: site.key,
       source: site.file,
@@ -6698,6 +6744,10 @@ function model(plan) {
       operator: site.operator,
       ordinal: site.ordinal,
       probe: site.probe,
+      reachable: owners(site.fnId).size > 0,
+      listed: listingOwners(site.fnId).size > 0,
+      owners: [...owners(site.fnId)].sort(),
+      listings: [...listingOwners(site.fnId)].sort(),
       kind,
       cause:
         kind === `timeout`
@@ -6708,7 +6758,10 @@ function model(plan) {
           ? detailOf(ownerTests(site.fnId), { site: site.id }).builtIn
           : undefined,
       ordinaryOutcome:
-        plan.ordinary && survivorKinds.has(kind) && ordinaryReaches(site),
+        plan.ordinary &&
+        owners(site.fnId).size > 0 &&
+        survivorKinds.has(kind) &&
+        ordinaryReaches(site),
     }
   })
   // Each authored mutant is judged alone, against the original source with
@@ -6726,12 +6779,17 @@ function model(plan) {
       // not-observed (the patch changed the code).
       kind: !a.applies
         ? `does-not-apply`
-        : owners(a.fn).size === 0
-          ? `unowned`
-          : ((kind) =>
-              blockedOr(a.fn, kind === `survived` ? `not-observed` : kind))(
-              judgedKind(ownerTests(a.fn), { authored: a.label }, options),
-            ),
+        : ((kind) =>
+            kind === `killed` || listingOwners(a.fn).size > 0
+              ? kind
+              : `uncovered`)(
+            owners(a.fn).size === 0
+              ? `uncovered`
+              : ((kind) =>
+                  blockedOr(a.fn, kind === `survived` ? `not-observed` : kind))(
+                  judgedKind(ownerTests(a.fn), { authored: a.label }, options),
+                ),
+          ),
       line: a.applies ? a.line : undefined,
       endLine: a.applies ? a.endLine : undefined,
       cause:
@@ -6742,7 +6800,7 @@ function model(plan) {
   })
   const authored = authoredAll[0]?.kind
   const isGap = (kind) =>
-    kind !== undefined && ![`killed`, `unowned`].includes(kind)
+    kind !== undefined && ![`killed`, `uncovered`].includes(kind)
   const count = (kind) => mutants.filter((m) => m.kind === kind).length
   // Each gap as the summary lists it: its key, its kind, and its line.
   const entries = [
@@ -6795,9 +6853,9 @@ function model(plan) {
     authoredLine: authoredAll[0]?.line,
     gaps,
     entries,
-    unowned: [
-      ...mutants.filter((m) => m.kind === `unowned`).map((m) => m.key),
-      ...authoredAll.filter((a) => a.kind === `unowned`).map((a) => a.key),
+    uncovered: [
+      ...mutants.filter((m) => m.kind === `uncovered`).map((m) => m.key),
+      ...authoredAll.filter((a) => a.kind === `uncovered`).map((a) => a.key),
     ].sort(),
     counts: {
       mutants: mutants.length + authoredAll.length,
@@ -9092,7 +9150,7 @@ function readCodeSpan(text) {
 }
 
 /**
- * The summary's counts, gap keys, unowned keys, and each listed gap's kind
+ * The summary's counts, gap keys, uncovered keys, and each listed gap's kind
  * and line, read from its text as the author reads it.
  */
 function readSummary(summary) {
@@ -9119,7 +9177,7 @@ function readSummary(summary) {
         }
       : undefined,
     gaps: keysAfter(`Key`).sort(),
-    unowned: keysAfter(`Unowned`).sort(),
+    uncovered: keysAfter(`Uncovered`).sort(),
     // Each listed gap's kind and line, from the bullet above its key.
     entries: (() => {
       const lines = summary.split(`\n`)

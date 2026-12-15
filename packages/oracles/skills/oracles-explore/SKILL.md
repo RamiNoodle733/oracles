@@ -110,7 +110,7 @@ credibility. So every finding needs a probe that the developer can run again.
   | shrinking           | cutting a failing history down to the smallest one that still fails                                   |
   | seed                | the number that makes a run's random histories the same every time                                    |
   | calibration         | a wrong answer planted in a run, to show that the check rejects it                                    |
-  | owns                | the functions an oracle answers for                                                                   |
+  | owns                | the functions whose public guarantees an oracle states                                                |
   | gap check           | makes small changes to a copy of the owned code, and shows each change that no law notices            |
   | mutant              | one small change the gap check makes to a copy of your code, such as `<` for `<=`                     |
   | mutation testing    | the older technique the gap check builds on: change the code, and see whether the tests notice        |

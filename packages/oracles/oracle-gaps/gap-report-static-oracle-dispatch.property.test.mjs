@@ -6,7 +6,7 @@
  * module-level object literal is owned when the literal is used dynamically
  * (`table[key]()`) or as a whole value (passed to a function, spread, or read
  * with `Object.values`). A static property read (`table.a()`) owns that one
- * member and leaves its sibling members unowned. An owns entry that names the
+ * member and leaves its sibling members uncovered. An owns entry that names the
  * literal owns no member either. Whenever the literal is reached, by a read or
  * by an owns entry, it also owns the module functions its initializer names by
  * shorthand (`{ helper }`), as it already owns them when written `{ helper:
@@ -20,7 +20,7 @@
  * ```ts
  * D[key]() // → in an owned function: every member of D owned
  * f(D) // → in an owned function: every member of D owned
- * D.a() // → in an owned function: D.a owned, D.b unowned
+ * D.a() // → in an owned function: D.a owned, D.b uncovered
  * ```
  *
  * The rule is an application of the ownership law of owners.mjs (P6, R6, I10):
@@ -204,8 +204,8 @@ const STATES = [
   `Object.values owns every member`,
   `a spread literal owns every member`,
   `a static read owns one member`,
-  `no use leaves the literal's members unowned`,
-  `an owns entry on the literal leaves its members unowned`,
+  `no use leaves the literal's members uncovered`,
+  `an owns entry on the literal leaves its members uncovered`,
   `a shorthand member names a module function`,
   `a member named like a function that run calls`,
 ]

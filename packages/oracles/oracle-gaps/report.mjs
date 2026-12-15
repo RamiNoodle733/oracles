@@ -13,7 +13,7 @@
 // (`renderStdout`) prints the totals, one legend line per class present (its
 // directive, with placeholders), and every gap once, one line each, grouped
 // by function, with owners printed once per function as package-relative
-// paths. Unowned warnings are counted per function. A gap is identified by an
+// paths. Uncovered warnings are counted per function. A gap is identified by an
 // anchor that survives unrelated edits and reformatting: the source file, the
 // function (`name`, or `Class.method`), the operator, and the tokens of the
 // innermost statement or declaration that holds the site, joined by single
@@ -295,8 +295,8 @@ export function renderReport({
 }) {
   const gaps = gapsOf(results)
   const guards = results.filter((r) => r.probeGuard)
-  const unowned = results.filter(
-    (r) => !r.probeGuard && r.outcome === `unowned`,
+  const uncovered = results.filter(
+    (r) => !r.probeGuard && r.outcome === `uncovered`,
   )
   const killed = results.filter((r) => r.outcome === `killed` && !r.probeGuard)
   const crashed = results.filter(
@@ -311,8 +311,8 @@ export function renderReport({
       `${killed.length} killed by a law on a reproducible route, ` +
       `${crashed.length} crashed production, ` +
       `**${gaps.length} gaps**.` +
-      (unowned.length > 0
-        ? ` ${unowned.length} mutants are in functions no oracle owns (warnings).`
+      (uncovered.length > 0
+        ? ` ${uncovered.length} mutants are in code no oracle property lists and no reachable property kills (warnings).`
         : ``) +
       (guards.length > 0
         ? ` ${guards.length} mutants of state-probe code (guards, helpers, and calls to them) are left out; reach agreement and the bundle check own them.`
@@ -398,20 +398,31 @@ export function renderReport({
     }
     lines.push(``)
   }
-  if (unowned.length > 0) {
+  if (uncovered.length > 0) {
     lines.push(
-      `## Unowned (warnings)`,
+      `## Uncovered (warnings)`,
       ``,
-      `No oracle's \`owns\` call tree contains these functions, so no test judges them.`,
+      `No oracle property lists this code, and no property that reaches it through a static call tree kills these mutants. This is uncovered design, not an enforcement gap. Decide whether to design its guarantees now; never narrow an \`owns\` list to remove a gap.`,
       ``,
     )
-    for (const [group, rows] of groupBy(unowned, groupOf)) {
+    for (const [group, rows] of groupBy(uncovered, groupOf)) {
       lines.push(
         `### ${group}: ${rows.length} ${rows.length === 1 ? `mutant` : `mutants`}`,
         ``,
-        ...rows.map((r) => `- Unowned: ${codeSpan(r.key)}`),
-        ``,
       )
+      for (const r of rows)
+        lines.push(
+          `- Uncovered: ${codeSpan(r.key)}`,
+          ...(r.failedBy?.length
+            ? [
+                `  - Reached by failing laws (not kills): ${r.failedBy.join(`, `)}`,
+              ]
+            : []),
+          ...(r.detectedOutcome && r.detectedOutcome !== `uncovered`
+            ? [`  - Reached outcome (not a kill): ${r.detectedOutcome}`]
+            : []),
+        )
+      lines.push(``)
     }
   }
   const byLaw = new Map()
@@ -435,7 +446,7 @@ export function renderReport({
 /**
  * The stdout summary: the totals, one legend line per class present, every
  * gap once under its function (owners printed once per function), the
- * unowned warnings counted per function, and the paths of the full report
+ * uncovered warnings counted per function, and the paths of the full report
  * and the results.
  */
 export function renderStdout({
@@ -449,8 +460,8 @@ export function renderStdout({
   typecheck,
 }) {
   const gaps = gapsOf(results)
-  const unowned = results.filter(
-    (r) => !r.probeGuard && r.outcome === `unowned`,
+  const uncovered = results.filter(
+    (r) => !r.probeGuard && r.outcome === `uncovered`,
   )
   const killed = results.filter((r) => r.outcome === `killed` && !r.probeGuard)
   const relative = (file) => relativeWithin(pkg, file) ?? file
@@ -470,7 +481,7 @@ export function renderStdout({
       : []),
     streamLine(
       `summary`,
-      `${run.id}: ${results.length} mutants, ${killed.length} killed, ${gaps.length} gaps, ${unowned.length} unowned (warnings). ${run.inputs}.`,
+      `${run.id}: ${results.length} mutants, ${killed.length} killed, ${gaps.length} gaps, ${uncovered.length} uncovered (warnings). ${run.inputs}.`,
     ),
   ]
   for (const kind of new Set(gaps.map(kindOf)))
@@ -487,11 +498,11 @@ export function renderStdout({
     )
     for (const gap of rows) lines.push(gapLine(gap))
   }
-  for (const [group, rows] of groupBy(unowned, groupOf))
+  for (const [group, rows] of groupBy(uncovered, groupOf))
     lines.push(
       streamLine(
         `note`,
-        `unowned ${group}: ${rows.length} ${rows.length === 1 ? `mutant` : `mutants`}`,
+        `uncovered ${group}: ${rows.length} ${rows.length === 1 ? `mutant` : `mutants`}`,
       ),
     )
   if (excluded.length > 0)

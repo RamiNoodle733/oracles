@@ -30,8 +30,8 @@ export default {
     },
     schema: [],
     messages: {
-      emptyOwns: `This \`owns\` list is empty: name the production code this oracle answers for, as \`owns: ['src/x.ts#fn']\`. Registration refuses an empty list.`,
-      missingOwns: `\`oracleProperty\` needs an \`owns\` list: the production code this oracle answers for, as \`owns: ['src/x.ts#fn']\`. Without it the gap check judges none of that code, and registration fails.`,
+      emptyOwns: `This \`owns\` list is empty: name the production code whose public guarantees this oracle states, as \`owns: ['src/x.ts#fn']\`. Registration refuses an empty list.`,
+      missingOwns: `\`oracleProperty\` needs an \`owns\` list: name the production code whose public guarantees this oracle states, as \`owns: ['src/x.ts#fn']\`. Without it the gap check judges none of that code, and registration fails.`,
     },
   },
   create(context) {

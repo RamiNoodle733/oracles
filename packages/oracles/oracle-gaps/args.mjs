@@ -388,7 +388,7 @@ function optionsOf(args, cwd) {
  * keys, and in the report: its real path relative to the package's real
  * path (`pkg`). A file that does not exist keeps its resolved path, so its
  * absence is reported where it is named. A file outside the package
- * refuses the run: the report would call its code unowned.
+ * refuses the run: the report would call its code uncovered.
  */
 export function packagePath(pkg, path) {
   const absolute = resolve(pkg, path)

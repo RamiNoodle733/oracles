@@ -27,7 +27,7 @@ pnpm exec oracle-gaps --package <package-dir> --source <src/file.ts> --seed <n>
 - An unnoticed fault starts an investigation. Check whether the histories reach it, the driver observes its consequences and the comparison recognizes the violation; strengthen the oracle and run again.
 - Enforcement gaps are not waived. If a gap exposes undecided behavior, resolve the design question; if the tooling is wrong, report the evidence and fix the tooling.
 - Explain the reported classes and the observation each asks the author to investigate.
-- Separate reproducible law verdicts from crashes, timeouts, ordinary-test results and unowned code.
+- Separate reproducible law verdicts from crashes, timeouts, ordinary-test results and uncovered code.
 - Link the relevant design/review instructions without copying the full workflow here.
 
 ## Replay a failure

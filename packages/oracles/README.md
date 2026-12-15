@@ -134,7 +134,7 @@ pnpm --filter @tanstack/oracles test:oracle-gaps:self:all --contexts 4
 
 The full component sweep includes every site of each selected module. Some
 modules also contain code the component owners do not judge; those sites remain
-explicit unowned warnings. A green ordinary test run is not a mutation sweep.
+explicit uncovered warnings. A green ordinary test run is not a mutation sweep.
 
 To select another module directly, use `--package packages/oracles`,
 `--source oracle-gaps/<module>.mjs` and

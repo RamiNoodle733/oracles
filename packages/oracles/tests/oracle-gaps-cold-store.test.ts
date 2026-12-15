@@ -201,7 +201,7 @@ describe(`cold runs through the CLI`, { timeout: 60_000 }, () => {
   // The analysis's ownership crosses its thread for the selected sources and
   // the authored mutants' sources (analysis-thread.mjs, `asked`): an
   // authored mutant on a source that is not selected is judged by the
-  // oracle that owns it, not reported unowned (review of #383).
+  // oracle that owns it, not reported uncovered (review of #383).
   test(`an authored mutant on a source that is not selected keeps its owner`, () => {
     const pkg = fixturePackage()
     writeFileSync(

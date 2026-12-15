@@ -13,8 +13,8 @@
 // 2. Finds every test file the package's Vitest config includes. A test file
 //    that calls `oracleProperty`, or passes `{ owns }` to any call (a
 //    wrapper that forwards it to `oracleProperty`), is an oracle file;
-//    owning an entry
-//    function owns its static call tree (owners.mjs). A declaration that
+//    listing an entry function creates its obligation, while its static call
+//    tree only supplies more mutants the property may kill (owners.mjs). A declaration that
 //    names nothing or is not a literal list refuses the run, because it would
 //    hide gaps.
 // 3. Runs every test file with no mutant active, the oracle files twice
@@ -30,8 +30,8 @@
 //    failing ordinary file is left out and listed.
 // 4. Runs each mutant against the owner files whose tests reached it, in a
 //    warm Vitest process, and classifies it (see `outcomeOf`): `killed` only
-//    by a law verdict on a reproducible route; otherwise a gap. A mutant in a
-//    function no oracle owns is `unowned`, a warning. Survivors are sorted
+//    by a law verdict on a reproducible route. A survivor in listed code is a
+//    gap; one reached only through call trees is `uncovered`, a warning. Survivors are sorted
 //    into `not-judged`, `indeterminate`, `dead-code`, `outside-annotation`, `branch-never-taken`,
 //    `not-infected`, and `not-observed` (classify.mjs).
 // 5. With --ordinary, runs a survivor against the ordinary tests that reach

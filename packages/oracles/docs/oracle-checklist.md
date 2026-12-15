@@ -155,7 +155,8 @@ No requirement here can be met by declaring something out of reach.
 - **Conditional obligation:** When a production mutant is run, the evidence
   MUST classify its outcome as one of: assertion failure, timeout, setup
   failure, runtime failure outside the intended comparison, unreached path, or
-  survival. A survivor is a gap (see [There are no exits](#there-are-no-exits)).
+  survival. A survivor in listed code is a gap; a reached-only survivor is
+  uncovered design (see [There are no exits](#there-are-no-exits)).
 - **Not required:** Checking in a mutant.
 
 ### ORC-007: Fixed and random campaigns with direct replay

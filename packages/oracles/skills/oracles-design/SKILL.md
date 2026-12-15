@@ -193,7 +193,7 @@ law during the work, rewrite the law block at once, not at the end.
 Write these down. They stay fixed while you build the oracle.
 
 - The laws and their checkpoints, as the developer approved them.
-- The owned production code: the files or functions the oracle answers for.
+- The owned production code: the files or functions whose public guarantees the law states.
 - The freedoms the contract leaves open, such as the order of independent
   events, scheduling, or representation. The oracle must accept every
   allowed choice.
@@ -424,18 +424,23 @@ Techniques: [guide § Histories](../../docs/guide.md#histories).
   instead, and registration warns about it; that search goes away before
   the first release. A state's forced-probe controls bind the same way,
   through the property's `probeHistories`.
-- **Ownership.** Put the owned code on the property's `owns` list. Every
+- **Ownership.** Put the code whose guarantees the law states on the property's `owns` list. Every
   oracle owns code, so the list is required: registration fails without it,
   and lint `oracle/owns` reports a call that names none. An entry is
-  a file (`src/x.ts`) or one function and its static call tree
-  (`src/x.ts#run`, `src/x.ts#Class.method`). Own only what the laws cover. The
-  gap check judges only owned code, and the gap check's `--source` selects
-  files.
+  a file (`src/x.ts`) or one function (`src/x.ts#run`,
+  `src/x.ts#Class.method`). A whole-file entry lists every function in the
+  file. A function entry lists that function and reaches its static call tree:
+  every reached property still runs against a callee's mutants and any kill
+  counts, but a surviving mutant is a gap only when a property lists its
+  function. Otherwise it is uncovered code, reported as a warning. Own only
+  what the laws cover; narrowing `owns` to remove a gap is a law change, never
+  a fix. The gap check's `--source` selects files.
   - A method of an object that a function returns (`createEmitter().emit`)
     has no name of its own. Own it through the enclosing function
     (`src/index.ts#createEmitter`).
-    That entry also brings in the sibling methods: cover them, or report their
-    gaps as outside this oracle's scope.
+    That entry lists every method defined in the enclosing function's text;
+    their survivors are gaps. Static references outside that text earn kill
+    credit without creating obligations.
   - The tree follows what the TypeScript checker resolves. A call whose
     target is typed only by an interface or a type parameter (`this.#queue.filter`
     where `#queue: QueueType`) reaches no function body, so it is not followed.
@@ -446,29 +451,30 @@ Techniques: [guide § Histories](../../docs/guide.md#histories).
     `index.js#default`. A named one keeps its name: `export default function
 pLimit` is `index.js#pLimit`. `exports.name = fn` is named `name`.
   - Module-level data (`const UNIT_MS = {...}`) is its own unit, named by its
-    variable. An owned function that reads it owns it, and what its
-    initializer refers to. An entry can also name it: `src/index.ts#UNIT_MS`.
+    variable. A listed function that reads it reaches it and what its
+    initializer refers to, which earns kill credit without listing those
+    units. An entry can list the data directly: `src/index.ts#UNIT_MS`.
     Methods and function properties defined inside an object literal
     (`const handlers = { a() {}, b: () => ... }`) are units of their own: a
-    static property read (`handlers.a()`, `handlers['a']()`) owns only `a`
-    and leaves the sibling methods unowned. Naming the variable directly in
+    static property read (`handlers.a()`, `handlers['a']()`) reaches only `a`
+    and leaves the sibling methods uncovered. Naming the variable directly in
     `owns` (`src/index.ts#handlers`) owns the variable's own non-function
     sites and no method. Indexing the object dynamically (`handlers[method]()`),
     passing it as a whole value (`dispatch(handlers)`, `Object.values(handlers)`),
     or spreading it (`{ ...handlers }`) brings every function defined inside
-    its initializer into the caller's tree, so owning the dispatch entry point
-    (`src/index.ts#handleInputChunk`) owns the whole dispatch table. Module
-    functions that the initializer names by shorthand (`{ helper }`) are owned
+    its initializer into the caller's tree, so listing the dispatch entry point
+    (`src/index.ts#handleInputChunk`) reaches the whole dispatch table. Module
+    functions that the initializer names by shorthand (`{ helper }`) are reached
     whenever the literal is reached, by a static read or an owns entry as well,
     as `{ helper: helper }` is; the module-data rule in
     `gap-report-oracle.property.test.mjs` (lines 70-75) is the reason. The
     dispatch law is judged by `gap-report-static-oracle-dispatch.property.test.mjs`.
     A destructured declaration (`const { a, b } = ...`) is not a unit: if a law
     depends on one, own the whole file.
-  - When an entry pulls in another contract (a batching API in the same
+  - When an entry reaches another contract (a batching API in the same
     file, or a helper in a default export's call tree that serves another
-    promise), write that contract's own oracle, or report its gaps as
-    outside this oracle's scope.
+    promise), write that contract's own oracle, or report it as uncovered and
+    ask whether to design it now.
   - Owned code that serves another module's contract belongs to that module's
     oracle. Owned code with no behavior anyone observes is possible dead code:
     investigate it as step 8 says.
@@ -552,10 +558,19 @@ Techniques: [guide § Evidence](../../docs/guide.md#evidence).
 
 ## 8. Close every gap
 
-Run the gap check on the owned code, then work from its report. Exit 2 is a
+Run the gap check on affected owned code and every changed source file,
+including files no oracle lists, then work from its report. Pass an unlisted
+file with at least one owned file, because a run that selects only unlisted
+files is refused. Exit 2 is a
 refusal: do what its `fix:` line says. Exit 3 is a CLI bug: report it with
 `<out>/error.log`, and do not change the oracle. Every gap
 comes with one instruction. Do what it says, within the rules below.
+
+Uncovered code is not a gap: no property lists it and no reachable property
+killed its mutants. Report it plainly and ask the developer whether to design
+its guarantees now. Never narrow an `owns` list, remove a property, or exclude
+an oracle file to turn an enforcement gap into uncovered design; that is a law
+change the developer decides.
 
 - **There are no equivalent mutants.** A surviving mutant shows a missing
   history, observation, or law, or it shows dead code.

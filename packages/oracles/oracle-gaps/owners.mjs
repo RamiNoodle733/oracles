@@ -28,7 +28,8 @@
 // names the package's file (args.mjs, packagePath), either alone (the whole
 // file) or with an entry function after the first `#` (`src/x.ts#run`,
 // `src/x.ts#Class.method`, `src/x.ts#Class.#private`).
-// Owning an entry function owns its text, every function defined inside it
+// Listing an entry function creates the oracle's obligation for that function.
+// Its text, every function defined inside it
 // whether or not anything refers to it, and its static reference tree within
 // the package, as the TypeScript type checker resolves it: every function, method, or
 // class that its body refers to, whether it calls it by name, through an
@@ -61,7 +62,7 @@
 // object literal's method or function property, is a unit of its own, owned
 // where something refers to it, not because the declaration's text holds it:
 // a static property read (`obj.a` or `obj['a']`) brings only that property
-// and leaves sibling functions unowned, and naming the declaration in an
+// and leaves sibling functions uncovered, and naming the declaration in an
 // `owns` entry (`src/x.ts#TABLE`) leaves its functions to their callers.
 // When an owned body indexes a data declaration dynamically (`handlers[key]`)
 // or uses it as a whole value (`dispatch(handlers)`, `Object.values(handlers)`),
@@ -70,10 +71,11 @@
 // value brings all its methods. A mutant belongs to
 // the innermost unit whose lines hold it. Two functions may share a name, as a getter and
 // its setter do, or two nested helpers; each is still its own function, and
-// owns entry that names them owns them all. A function's owners are the
-// oracle files whose trees contain it. A gap is judged across all of them: a
-// mutant is killed when any owner kills it, and a function with no owner is
-// reported as `unowned`, a warning rather than a gap.
+// owns entry that names them lists them all. A function's reachable owners are
+// the oracle files whose trees contain it; its listing owners are the files
+// whose entries name it, or name its whole source. A kill by any reachable
+// owner counts. A survivor is a gap only when it has a listing owner; otherwise
+// it is reported as `uncovered`, a warning rather than a gap.
 import { relative, resolve } from 'node:path'
 import { isOutside } from './args.mjs'
 import { posix } from './paths.mjs'
@@ -358,8 +360,11 @@ export function ownership(ts, program, pkg, oracles, progress = () => {}) {
   // owner the same (issue #173).
   // Owners by function, and a whole file's owners by its source.
   const owners = new Map()
+  const listings = new Map()
   const add = (key, oracle) =>
     owners.set(key, new Set([...(owners.get(key) ?? []), oracle]))
+  const list = (key, oracle) =>
+    listings.set(key, new Set([...(listings.get(key) ?? []), oracle]))
   // The references live in this block only: the walk needs them, and the
   // ownership that a memo keeps does not (review of #383).
   {
@@ -373,10 +378,12 @@ export function ownership(ts, program, pkg, oracles, progress = () => {}) {
         const [source, entryFunction] = splitEntry(entry)
         if (entryFunction === undefined) {
           add(source, oracle)
+          list(source, oracle)
           continue
         }
         const seen = new Set()
-        // Owning a function owns its whole text, every function defined in it
+        const listed = new Set()
+        // Listing a function reaches its whole text, every function defined in it
         // whether or not anything calls it (a gap there often marks dead
         // code), and what its text refers to outside it (maintainer
         // decision, 2026-11-08).
@@ -400,13 +407,34 @@ export function ownership(ts, program, pkg, oracles, progress = () => {}) {
             walk(functions[at])
           for (const next of referencesFrom(fn)) walk(next)
         }
+        // Listing a function lists every function defined in its text, called
+        // or not (maintainer decision, 2026-11-08). References outside that
+        // text earn kill credit through `walk`, but do not create obligations.
+        const listText = (fn) => {
+          if (listed.has(fn)) return
+          listed.add(fn)
+          list(fn, oracle)
+          if (ts.isVariableDeclaration(fn.node)) return
+          const functions = functionsOf(
+            posix(relative(pkg, fn.node.getSourceFile().fileName)),
+          )
+          for (
+            let at = functions.indexOf(fn) + 1;
+            at < functions.length && functions[at].start < fn.end;
+            at += 1
+          )
+            listText(functions[at])
+        }
         for (const fn of functionsOf(source))
-          if (fn.name === entryFunction) walk(fn)
+          if (fn.name === entryFunction) {
+            listText(fn)
+            walk(fn)
+          }
         progress()
       }
   }
   return {
-    ...queries(functionsOf, owners),
+    ...queries(functionsOf, owners, listings),
     /**
      * The ownership's answers for `sources` and the oracle files `files`, as
      * plain data that crosses a thread (analysis-thread.mjs): each source's
@@ -422,8 +450,10 @@ export function ownership(ts, program, pkg, oracles, progress = () => {}) {
           start: fn.start,
           end: fn.end,
           owners: [...(owners.get(fn) ?? [])],
+          listed: [...(listings.get(fn) ?? [])],
         })),
         [...(owners.get(source) ?? [])],
+        [...(listings.get(source) ?? [])],
       ]),
       owning: owningFiles(functionsOf, owners, files),
     }),
@@ -437,25 +467,37 @@ export function ownership(ts, program, pkg, oracles, progress = () => {}) {
 export function ownershipView(snapshot) {
   const functions = new Map()
   const owners = new Map()
-  for (const [source, units, sourceOwners] of snapshot.sources) {
+  const listings = new Map()
+  for (const [
+    source,
+    units,
+    sourceOwners,
+    sourceListings,
+  ] of snapshot.sources) {
     functions.set(
       source,
-      units.map(({ owners: unitOwners, ...fn }) => {
+      units.map(({ owners: unitOwners, listed: unitListings, ...fn }) => {
         if (unitOwners.length > 0) owners.set(fn, new Set(unitOwners))
+        if (unitListings.length > 0) listings.set(fn, new Set(unitListings))
         return fn
       }),
     )
     if (sourceOwners.length > 0) owners.set(source, new Set(sourceOwners))
+    if (sourceListings.length > 0) listings.set(source, new Set(sourceListings))
   }
   const owning = new Set(snapshot.owning)
   return {
-    ...queries((source) => {
-      // A query of a source the snapshot does not hold has no answer here:
-      // it would read as unowned, so it throws (oracles-review of #383).
-      if (!functions.has(source))
-        throw new Error(`the ownership snapshot holds no source ${source}`)
-      return functions.get(source)
-    }, owners),
+    ...queries(
+      (source) => {
+        // A query of a source the snapshot does not hold has no answer here:
+        // it would read as uncovered, so it throws (oracles-review of #383).
+        if (!functions.has(source))
+          throw new Error(`the ownership snapshot holds no source ${source}`)
+        return functions.get(source)
+      },
+      owners,
+      listings,
+    ),
     // The snapshot holds the units of its sources only, and an oracle file
     // may own a function elsewhere, so it answers from the files it was
     // given.
@@ -479,7 +521,7 @@ function owningFiles(functionsOf, owners, files) {
  * The ownership's queries over `functionsOf` (a source's units, in document
  * order) and `owners` (by unit, and a whole file's by its source).
  */
-function queries(functionsOf, owners) {
+function queries(functionsOf, owners, listings) {
   return {
     has: (source, name) => functionsOf(source).some((fn) => fn.name === name),
     /** Whether a function of the source, or the whole source, has an owner. */
@@ -515,6 +557,10 @@ function queries(functionsOf, owners) {
         owners: new Set([
           ...(owners.get(best) ?? []),
           ...(owners.get(source) ?? []),
+        ]),
+        listed: new Set([
+          ...(listings.get(best) ?? []),
+          ...(listings.get(source) ?? []),
         ]),
       }
     },

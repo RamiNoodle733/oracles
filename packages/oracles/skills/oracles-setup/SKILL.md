@@ -291,7 +291,7 @@ On an upgrade, replace everything between the markers and keep the rest
 of the file.
 
 ```md
-<!-- BEGIN @tanstack/oracles (template 4) -->
+<!-- BEGIN @tanstack/oracles (template 5) -->
 
 ## Oracle tests
 
@@ -336,8 +336,10 @@ optimization project.
   path of its own (never a fixed path under `/tmp`), and read the new lines
   every few seconds, acting on a failure first. Stop a
   run only by the process ID you recorded, never by name.
-- **Green is not done.** A gap is a change to the owned code that no law
-  notices. There are no equivalent mutants: never call one equivalent.
+- **Green is not done.** A gap is a change to code a property lists that no
+  law notices. Code no property lists is uncovered design: report it and ask
+  whether to design it now. Never narrow an `owns` list to remove a gap.
+  There are no equivalent mutants: never call one equivalent.
   Widen the histories or the check until the oracle sees it, and keep going
   until a bug or a design question turns up.
 - **Report classes of bugs:** the rule broken, and the measured share of
@@ -461,8 +463,9 @@ the fix, then run the gap check again for a full report.
 Put the oracle's `owns` list on its `oracleProperty` call: it is required, and
 registration fails without it. An entry is a file
 (`src/index.ts`) or one function in it (`src/index.ts#parse`, or
-`src/x.ts#Class.method`). A function entry owns that function and its static
-call tree, including the module-level data it reads. An unnamed default
+`src/x.ts#Class.method`). A function entry lists that function and every
+function defined in its text, and reaches its static call tree for kill credit,
+including the module-level data it reads. An unnamed default
 export is `src/index.ts#default`; a named one keeps its name
 (`src/index.ts#pLimit`). For a first oracle, own only the function it covers.
 If the gap check refuses with "no oracle file", the oracle is not
@@ -528,7 +531,9 @@ If your shell does not keep variables between commands, write the path and
 the process ID to a file in the probe's scratch directory (its `mktemp -d`
 directory), never to a shared fixed path.
 
-Run the gap check on the owned source:
+Run the gap check on affected owned code and every changed source file,
+including files no oracle lists. Pass an unlisted file with at least one owned
+file, because a run that selects only unlisted files is refused:
 
 ```sh
 pnpm exec oracle-gaps --package <package dir> --source <src/file.ts> \
@@ -538,9 +543,9 @@ pnpm exec oracle-gaps --package <package dir> --source <src/file.ts> \
 Add `--config <file>` (relative to the package) when the oracle Vitest config
 is not Vite's default name. The baseline prints which config it used.
 
-- `--source` selects files. `owns` can name a single function in a file, so
-  the report judges only the owned functions. Code in the file that no oracle
-  owns appears as unowned warnings.
+- `--source` selects files. `owns` can list a single function in a file. Its
+  call tree still earns kills, but survivors outside listed functions appear
+  as uncovered warnings rather than gaps.
 - Pass `--seed`, so the baseline and every mutant run the same histories.
   The report goes to a directory in the OS temp directory, and its path is
   printed at the end. Nothing is written into the repository.

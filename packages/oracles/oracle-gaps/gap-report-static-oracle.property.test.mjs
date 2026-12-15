@@ -36,8 +36,10 @@
  *   function, line, operator, and order on the line.
  * - **Probe-only code.** Each mutant is marked as probe code exactly when the
  *   model says its site is probe-only code.
- * - **Ownership.** A mutant's function has an owner exactly when the model
- *   says it is not `unowned`. Module-level data is a unit of its own, named
+ * - **Ownership.** A mutant's function has reachable owners exactly when the
+ *   model's call trees contain it, and listing owners exactly when an entry
+ *   names that function, an enclosing function whose text defines it, or its
+ *   whole file. A snapshot round trip preserves both sets. Module-level data is a unit of its own, named
  *   by its variable: owned through the functions that read it, by an owns
  *   entry that names it, or by a whole-file entry, and what its initializer
  *   holds is in its tree (F10). An `owns` key inside an assertion's
@@ -88,7 +90,7 @@
  * killed, and anything else that needs a test run, is the end-to-end
  * oracle's. A function defined inside an owned function is owned with it,
  * called or not (`w_dead`, `w_closure`; maintainer decision, 2026-11-08).
- * The same-line witness `w_pair` is unowned and judges names only. No test
+ * The same-line witness `w_pair` is uncovered and judges names only. No test
  * calls the same-named functions, accessors, or field
  * arrows, so their outcomes beyond ownership are not judged. The rune
  * judge restates Svelte's rule; the Svelte compiler itself is not installed
@@ -112,11 +114,12 @@ import {
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
-import { dirname, join, sep } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '../src/oracle-property.ts'
 import { analyze, isRunnerCopy } from './analysis.mjs'
+import { ownershipView } from './owners.mjs'
 import {
   ASSERTION_FORMS,
   DERIVED,
@@ -180,6 +183,7 @@ function analyzeFixture(dir, files, plan) {
     )
     const outputs = defaultOutputsOf(dir, sources)
     const { mutants, owned, instrumented } = analyze(ts, dir, sources, tests)
+    const crossed = ownershipView(owned.snapshot(sources, tests))
     // A run's keys come from the whole mutant list, whatever its selection
     // (--only, --sample). The full run's keys are the reference, read before
     // any selection runs; a selected run must key each mutant it selects the
@@ -192,6 +196,11 @@ function analyzeFixture(dir, files, plan) {
       operator: m.operator,
       probe: m.probeGuard === true,
       owned: owned.at(m.source, m.position).owners.size > 0,
+      listed: owned.at(m.source, m.position).listed.size > 0,
+      owners: [...owned.at(m.source, m.position).owners].sort(),
+      listings: [...owned.at(m.source, m.position).listed].sort(),
+      crossedOwners: [...crossed.at(m.source, m.position).owners].sort(),
+      crossedListings: [...crossed.at(m.source, m.position).listed].sort(),
       key: m.key,
     }))
     const only = new Set(mutants.filter((_, i) => i % 2 === 0).map((m) => m.id))
@@ -784,9 +793,9 @@ const namedStates = {
 }
 
 // Module-level data (F10), by how its declaration is owned: through the
-// functions that read it alone, by one owned and one unowned reader, by an
-// owns entry that names it, or by a whole-file entry alone; and left unowned
-// when only unowned functions read it. Whether an owner reads it is the
+// functions that read it alone, by one owned and one uncovered reader, by an
+// owns entry that names it, or by a whole-file entry alone; and left uncovered
+// when only uncovered functions read it. Whether an owner reads it is the
 // plan's, through the model's call trees.
 const dataStates = (plan, datum, m) => {
   const owners = ownersOf({ ...plan, wholeFile: `none` })
@@ -799,10 +808,12 @@ const dataStates = (plan, datum, m) => {
   if (m.owned && !direct && plan.wholeFile === `none` && owned.length > 0) {
     states.push(`module ${datum.shape} data owned through its reader`)
     if (owned.length < readers.length)
-      states.push(`module data read by an owned and an unowned function owned`)
+      states.push(
+        `module data read by an owned and an uncovered function owned`,
+      )
   }
   if (!m.owned && readers.length > 0)
-    states.push(`module data read only by unowned functions unowned`)
+    states.push(`module data read only by uncovered functions uncovered`)
   if (m.owned && direct && readers.length === 0 && plan.wholeFile === `none`)
     states.push(`module data named in an owns entry owned`)
   if (m.owned && !direct && plan.wholeFile !== `none` && owned.length === 0)
@@ -825,14 +836,14 @@ const importStates = Object.fromEntries(
 )
 const dataReach = [
   ...dataShapes.map((d) => `module ${d.shape} data owned through its reader`),
-  `module data read by an owned and an unowned function owned`,
-  `module data read only by unowned functions unowned`,
+  `module data read by an owned and an uncovered function owned`,
+  `module data read only by uncovered functions uncovered`,
   `module data named in an owns entry owned`,
   `module data owned by a whole-file entry`,
   `a function that module data holds owned through it`,
   `a method of module data owned through its call`,
-  `a method of read module data that nothing calls unowned`,
-  `a method of module data that an entry names unowned`,
+  `a method of read module data that nothing calls uncovered`,
+  `a method of module data that an entry names uncovered`,
 ]
 
 async function driver(plan, observe) {
@@ -939,10 +950,10 @@ async function driver(plan, observe) {
       }
       if (m.owned && ownedStates[m.function])
         states.add(ownedStates[m.function])
-      if (!m.owned) states.add(`unowned`)
+      if (!m.owned) states.add(`uncovered`)
       if (m.function === `W4.step` && !m.owned)
         states.add(`a constructed class brings only what is referenced`)
-      if (m.source === LIB && !m.owned) states.add(`unowned in another file`)
+      if (m.source === LIB && !m.owned) states.add(`uncovered in another file`)
       if (m.function === `reportAndPush`) states.add(`mixed helper judged`)
       // An unnamed export, owned through the entry that names it `default`
       // (or its CommonJS export's name).
@@ -991,9 +1002,11 @@ async function driver(plan, observe) {
             fn.body.some((x) => x.kind === `readData` && x.shape === `methods`),
           )
         )
-          states.add(`a method of read module data that nothing calls unowned`)
+          states.add(
+            `a method of read module data that nothing calls uncovered`,
+          )
         if (!m.owned && methods.owners.length > 0)
-          states.add(`a method of module data that an entry names unowned`)
+          states.add(`a method of module data that an entry names uncovered`)
       }
       const generated = plan.functions.find(
         (fn) => fn.generated && fn.id === m.function,
@@ -1254,11 +1267,57 @@ function check(plan, observations, expected) {
         `probe-only code`,
       )
   for (const [owed, m] of pairs)
-    if (!owed.probe && m.owned !== (owed.kind !== `unowned`))
+    if (!owed.probe && m.owned !== owed.reachable)
       return violation(
         `static`,
-        `${siteOf(m)}: ${m.owned ? `owned` : `unowned`}, owed ${owed.kind === `unowned` ? `unowned` : `owned`}`,
+        `${siteOf(m)}: reachable is ${m.owned}, owed ${owed.reachable}`,
         `ownership`,
+      )
+  const ownerIds = (files) =>
+    files.map((file) => basename(file).replace(/\.test\.[^.]+$/, ``)).sort()
+  for (const [owed, m] of pairs)
+    if (
+      !owed.probe &&
+      JSON.stringify(ownerIds(m.owners)) !== JSON.stringify(owed.owners)
+    )
+      return violation(
+        `static`,
+        `${siteOf(m)}: owners ${JSON.stringify(ownerIds(m.owners))}, owed ${JSON.stringify(owed.owners)}`,
+        `ownership`,
+      )
+  for (const [owed, m] of pairs)
+    if (!owed.probe && m.listed !== owed.listed)
+      return violation(
+        `static`,
+        `${siteOf(m)}: listing is ${m.listed}, owed ${owed.listed}`,
+        `ownership`,
+      )
+  for (const [owed, m] of pairs)
+    if (
+      !owed.probe &&
+      JSON.stringify(ownerIds(m.listings)) !== JSON.stringify(owed.listings)
+    )
+      return violation(
+        `static`,
+        `${siteOf(m)}: listings ${JSON.stringify(ownerIds(m.listings))}, owed ${JSON.stringify(owed.listings)}`,
+        `ownership`,
+      )
+  for (const [, m] of pairs)
+    if (
+      JSON.stringify(m.crossedOwners) !== JSON.stringify(m.owners) ||
+      JSON.stringify(m.crossedListings) !== JSON.stringify(m.listings)
+    )
+      return violation(
+        `static`,
+        `${siteOf(m)}: ownership changed across the worker snapshot`,
+        `ownership`,
+        {
+          actual: {
+            owners: m.crossedOwners,
+            listed: m.crossedListings,
+          },
+          expected: { owners: m.owners, listed: m.listings },
+        },
       )
   for (const [owed, m] of pairs)
     if (m.key !== owed.key)
@@ -1394,13 +1453,34 @@ const calibrations = [
     }),
   },
   {
-    name: `an owned mutant is reported unowned`,
+    name: `an owned mutant is reported uncovered`,
     history: { constructed: `every static state` },
     law: `ownership`,
     corrupt: corrupt(`static`, (v) => {
       const m = v.mutants.find((x) => !x.probe && x.owned)
       if (!m) return false
       m.owned = false
+    }),
+  },
+  {
+    name: `a listed mutant is reported as reached only`,
+    history: { constructed: `every static state` },
+    law: `ownership`,
+    corrupt: corrupt(`static`, (v) => {
+      const m = v.mutants.find((x) => !x.probe && x.listed)
+      if (!m) return false
+      m.listed = false
+    }),
+  },
+  {
+    name: `one of a mutant's owners is omitted from both ownership views`,
+    history: { constructed: `every static state` },
+    law: `ownership`,
+    corrupt: corrupt(`static`, (v) => {
+      const m = v.mutants.find((x) => !x.probe && x.owners.length > 1)
+      if (!m) return false
+      m.owners.shift()
+      m.crossedOwners.shift()
     }),
   },
   {
@@ -1521,9 +1601,9 @@ const required = [
   `derived probe helper`,
   `derived probe helper chain`,
   `mixed helper judged`,
-  `unowned`,
+  `uncovered`,
   `a constructed class brings only what is referenced`,
-  `unowned in another file`,
+  `uncovered in another file`,
   `owned by a whole-file entry`,
   `old probe form judged`,
   `production beside a probe`,
@@ -1544,6 +1624,7 @@ const required = [
 
 oracleProperty({
   owns: [
+    'oracle-gaps/owners.mjs',
     'oracle-gaps/analysis.mjs#analyze',
     'oracle-gaps/analysis.mjs#isRunnerCopy',
     'oracle-gaps/args.mjs#parseArgs',
@@ -1552,9 +1633,9 @@ oracleProperty({
   ],
   id: `oracle-gaps.report-static`,
   law: {
-    statement: `The gap report's static half keeps every Svelte rune where Svelte allows it, gives each run's default output a directory of its own under its package's state, so runs of one package and of two packages never collide, enumerates the promised operator mutants, marks exactly the probe-only code, refuses broken owns declarations, reads no owns from an assertion's arguments (an expect chain, Vitest's assert or chai, or expectTypeOf), gives each function the owners whose call trees contain it, anchors each mutant's key, keeps keys, probe marks, and ownership stable under unrelated edits, and keeps each derived class's \`super(...)\` call unconditional. In a derived constructor, no mutant site lies before the first statement that calls super or inside that statement (an arrow inherits super, so an arrow's call counts), and statements after it keep their sites. So no mutant, when active, prevents or delays the super call. With no mutant active the instrumented class behaves as its source does, and under every mutant the constructor completes with its base class's tag unless an early return ends it first. Bad arguments (a missing --package or --source, a --package that does not exist, a source outside the package, a bad --env-prefix, --seed, count, or limit, an unknown --pool, a --mutants directory that does not exist, an option with no value, an unknown option, one long past a pipe's buffer included, a --source that is missing or is a directory, a --config that is missing or is a directory, a --mutants file that is not JSON, lacks a field, or repeats an id, and a --diff-base that names no commit of the git repository that holds the package) refuse the real CLI, cold or with --daemon, with exit 2 and a refused: block that names the cause, then one fix: directive that offers no way around the fix, and no stack trace, and a last line oracle-gaps: done refused, which names the refusal's summary.md with --out; with --out, the refusal replaces an earlier run's results.json there and removes its error.log.`,
-    authority: `The maintainer's gap-check decisions in design runs v11, v14, and v19 (2026-11-04 and 2026-11-05), as for oracle-gaps.report; the frozen design's plan for an oracle over the checker's pure core (v19 P10, F4); the maintainer's few-seconds budget for an incremental test run (2026-11-05); for rune placement, Svelte 5's placement rule for runes (state_invalid_placement, effect_invalid_placement) and the maintainer's report of svelte-db's useLiveQuery.svelte.ts failing to compile under instrumentation (2026-11-08); for derived classes, the gap report's contract that instrumentation with no mutant active does not change behavior and that a mutant is a legal program variant (the operator contract in schemata.mjs), ECMAScript's rule that a derived constructor calls \`super\` before it reads \`this\` and before it returns, the maintainer's report of TanStack DB's subscription.ts failing with no mutant active (G11, 2026-11-09), and the maintainer's decision of 2026-11-09 on the derived constructor's site region (every shape of super, including an early return before it, is covered by the one rule); for the report-shaped ending, the maintainer's decision of 2026-11-10 ("we should never just crash -- the cli should also return something sensible") and the usage text in args.mjs, the CLI's documented interface; for the done line, the maintainer's request for a greppable stream (2026-11-12, relayed by the coordinator).`,
-    limits: `The grammar and model of oracle-gaps.report, with its limits. Outcomes that need test runs, and the failing-owner refusal, belong to oracle-gaps.report. Same-named functions, accessors, and field arrows are judged for ownership only; runes only as $state, $state.raw, $derived, $derived.by, $effect, and $effect.pre in a .svelte.ts module, judged by a restatement of Svelte's placement rule rather than the compiler. A derived class is judged in this oracle's in-process run and in the end-to-end oracle's static half: the end-to-end oracle instruments its file and judges its sites as unowned, but no test imports or constructs the class, so no test runs it. The in-process run transpiles the file to CommonJS at ES2022; other downlevel targets and Vitest's own transform are not exercised. The mutant switch (switchFor) is a hand copy of the switch's contract in schemata.mjs, not the capture setup's runtime: the capture setup imports Vitest and installs timers and globals when it loads, so it cannot run in-process. The derived grammar has one derived class per history, with parameter properties, a field, statements before and after super, an early return before it, and the four forms of the super call (a statement, an arrow argument, and the right operand of \`&&\` or \`||\`). It has no super call in a method, a nested class, or a \`super.method()\` call, and no default parameter. Module-level data is four \`const\` declarations of the main source (an object literal, an array that holds \`devBuild\` as a value, a boolean, and an object of two methods), and a top-level loop of the \`..gen/\` file whose variable is no unit, each read in place by generated or witness functions or named by an owns entry; data imported from another file, \`let\` data, enums, and default exports are not generated. A destructured declaration (\`const { a } = obj\`) stays \`<module>\`, and a function made by a call (\`const h = memo(() => …)\`) now belongs to the unit \`h\`; neither is generated. Unnamed exports are seven files of a helper and one exported function each (an ES default function, a default arrow bare and in parentheses, CommonJS \`module.exports\` alone and chained through \`exports\`, \`exports.default\`, and \`exports.run\`), each calling its helper, owned through an owns entry that names them or through an importer that imports and calls each but \`exports.default\` (a default import of a CommonJS module resolves to the module, not its \`default\`, so a reference to \`exports.default\` through an import is not judged). TypeScript's \`export = <function>\` is named \`default\` by the same rule but is not generated, nor is \`export default class {}\` or \`module.exports = { ... }\` (whose methods are named by their properties). A mutant of these forms was keyed \`<module>\` before and is keyed \`default\` (or its export's name) now: a one-time change of saved keys. A method that module data holds references nothing, so whether a method's references stay out of the declaration's tree is not judged. The ending law is judged here only for argument refusals, one fault per history; refusals from the analysis and the runner, and the daemon's own path, are the end-to-end oracle's. No legal history reaches an internal error, so its shape (exit 3, the stack in error.log) is not judged; a calibration shows that the check rejects a stack trace on stderr. \`--help\` prints its usage text with no prefix and no done line, which the register's M entry "\`--help\` is exempt" (2026-11-16) adds to P10's exemptions, and this oracle owes exactly that text; \`--stop-daemon\`, read the same way as a command outside the run protocol (C, pending ratification), prints nothing and exits 0, which no oracle judges here (the end-to-end oracle runs it and does not observe its streams).`,
+    statement: `The gap report's static half keeps every Svelte rune where Svelte allows it, gives each run's default output a directory of its own under its package's state, so runs of one package and of two packages never collide, enumerates the promised operator mutants, marks exactly the probe-only code, refuses broken owns declarations, reads no owns from an assertion's arguments (an expect chain, Vitest's assert or chai, or expectTypeOf), gives each function the reachable owners whose call trees contain it and the listing owners whose entries name it or its whole file, anchors each mutant's key, keeps keys, probe marks, and ownership stable under unrelated edits, and keeps each derived class's \`super(...)\` call unconditional. In a derived constructor, no mutant site lies before the first statement that calls super or inside that statement (an arrow inherits super, so an arrow's call counts), and statements after it keep their sites. So no mutant, when active, prevents or delays the super call. With no mutant active the instrumented class behaves as its source does, and under every mutant the constructor completes with its base class's tag unless an early return ends it first. Bad arguments (a missing --package or --source, a --package that does not exist, a source outside the package, a bad --env-prefix, --seed, count, or limit, an unknown --pool, a --mutants directory that does not exist, an option with no value, an unknown option, one long past a pipe's buffer included, a --source that is missing or is a directory, a --config that is missing or is a directory, a --mutants file that is not JSON, lacks a field, or repeats an id, and a --diff-base that names no commit of the git repository that holds the package) refuse the real CLI, cold or with --daemon, with exit 2 and a refused: block that names the cause, then one fix: directive that offers no way around the fix, and no stack trace, and a last line oracle-gaps: done refused, which names the refusal's summary.md with --out; with --out, the refusal replaces an earlier run's results.json there and removes its error.log.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a function or whole-file entry creates the listing obligation, while its static call tree earns credit only; a whole-file entry lists every function. The maintainer's earlier gap-check decisions in design runs v11, v14, and v19 (2026-11-04 and 2026-11-05), as for oracle-gaps.report; the frozen design's plan for an oracle over the checker's pure core (v19 P10, F4); the maintainer's few-seconds budget for an incremental test run (2026-11-05); for rune placement, Svelte 5's placement rule for runes (state_invalid_placement, effect_invalid_placement) and the maintainer's report of svelte-db's useLiveQuery.svelte.ts failing to compile under instrumentation (2026-11-08); for derived classes, the gap report's contract that instrumentation with no mutant active does not change behavior and that a mutant is a legal program variant (the operator contract in schemata.mjs), ECMAScript's rule that a derived constructor calls \`super\` before it reads \`this\` and before it returns, the maintainer's report of TanStack DB's subscription.ts failing with no mutant active (G11, 2026-11-09), and the maintainer's decision of 2026-11-09 on the derived constructor's site region (every shape of super, including an early return before it, is covered by the one rule); for the report-shaped ending, the maintainer's decision of 2026-11-10 ("we should never just crash -- the cli should also return something sensible") and the usage text in args.mjs, the CLI's documented interface; for the done line, the maintainer's request for a greppable stream (2026-11-12, relayed by the coordinator).`,
+    limits: `The grammar and model of oracle-gaps.report, with its limits. Outcomes that need test runs, and the failing-owner refusal, belong to oracle-gaps.report. Same-named functions, accessors, and field arrows are judged for ownership only; runes only as $state, $state.raw, $derived, $derived.by, $effect, and $effect.pre in a .svelte.ts module, judged by a restatement of Svelte's placement rule rather than the compiler. A derived class is judged in this oracle's in-process run and in the end-to-end oracle's static half: the end-to-end oracle instruments its file and judges its sites as uncovered, but no test imports or constructs the class, so no test runs it. The in-process run transpiles the file to CommonJS at ES2022; other downlevel targets and Vitest's own transform are not exercised. The mutant switch (switchFor) is a hand copy of the switch's contract in schemata.mjs, not the capture setup's runtime: the capture setup imports Vitest and installs timers and globals when it loads, so it cannot run in-process. The derived grammar has one derived class per history, with parameter properties, a field, statements before and after super, an early return before it, and the four forms of the super call (a statement, an arrow argument, and the right operand of \`&&\` or \`||\`). It has no super call in a method, a nested class, or a \`super.method()\` call, and no default parameter. Module-level data is four \`const\` declarations of the main source (an object literal, an array that holds \`devBuild\` as a value, a boolean, and an object of two methods), and a top-level loop of the \`..gen/\` file whose variable is no unit, each read in place by generated or witness functions or named by an owns entry; data imported from another file, \`let\` data, enums, and default exports are not generated. A destructured declaration (\`const { a } = obj\`) stays \`<module>\`, and a function made by a call (\`const h = memo(() => …)\`) now belongs to the unit \`h\`; neither is generated. Unnamed exports are seven files of a helper and one exported function each (an ES default function, a default arrow bare and in parentheses, CommonJS \`module.exports\` alone and chained through \`exports\`, \`exports.default\`, and \`exports.run\`), each calling its helper, owned through an owns entry that names them or through an importer that imports and calls each but \`exports.default\` (a default import of a CommonJS module resolves to the module, not its \`default\`, so a reference to \`exports.default\` through an import is not judged). TypeScript's \`export = <function>\` is named \`default\` by the same rule but is not generated, nor is \`export default class {}\` or \`module.exports = { ... }\` (whose methods are named by their properties). A mutant of these forms was keyed \`<module>\` before and is keyed \`default\` (or its export's name) now: a one-time change of saved keys. A method that module data holds references nothing, so whether a method's references stay out of the declaration's tree is not judged. The ending law is judged here only for argument refusals, one fault per history; refusals from the analysis and the runner, and the daemon's own path, are the end-to-end oracle's. No legal history reaches an internal error, so its shape (exit 3, the stack in error.log) is not judged; a calibration shows that the check rejects a stack trace on stderr. \`--help\` prints its usage text with no prefix and no done line, which the register's M entry "\`--help\` is exempt" (2026-11-16) adds to P10's exemptions, and this oracle owes exactly that text; \`--stop-daemon\`, read the same way as a command outside the run protocol (C, pending ratification), prints nothing and exits 0, which no oracle judges here (the end-to-end oracle runs it and does not observe its streams).`,
   },
   histories: {
     arbitrary: argumentHistories,
@@ -1675,17 +1756,17 @@ oracleProperty({
         }),
       },
       {
-        // An array that an owned and an unowned function read, a primitive
-        // that only the unowned one reads, and an object that no function
+        // An array that an owned and an uncovered function read, a primitive
+        // that only the uncovered one reads, and an object that no function
         // reads and an owns entry names.
         name: `module data owned by readers and by name`,
         enters: [
-          `module data read by an owned and an unowned function owned`,
-          `module data read only by unowned functions unowned`,
+          `module data read by an owned and an uncovered function owned`,
+          `module data read only by uncovered functions uncovered`,
           `module data named in an owns entry owned`,
           `a function that module data holds owned through it`,
           `a method of module data owned through its call`,
-          `a method of read module data that nothing calls unowned`,
+          `a method of read module data that nothing calls uncovered`,
         ],
         build: (generated) => ({
           ...generated,
@@ -1712,7 +1793,7 @@ oracleProperty({
       {
         // A declaration of methods that an entry names and nothing reads.
         name: `module data named by an entry leaves its methods to their callers`,
-        enters: [`a method of module data that an entry names unowned`],
+        enters: [`a method of module data that an entry names uncovered`],
         build: (generated) => ({
           ...generated,
           functions: [[{ kind: `push`, quote: `'` }]],

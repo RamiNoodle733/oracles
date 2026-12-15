@@ -24,7 +24,7 @@ function makePackage(files: Record<string, string>) {
   return pkg
 }
 
-function ownersAt(
+function ownershipAt(
   pkg: string,
   sources: Array<string>,
   testFile: string,
@@ -35,7 +35,17 @@ function ownersAt(
   const text = readFileSync(join(pkg, source), `utf8`)
   const position = text.indexOf(snippet)
   expect(position).toBeGreaterThanOrEqual(0)
-  return owned.at(source, position).owners
+  return owned.at(source, position)
+}
+
+function ownersAt(
+  pkg: string,
+  sources: Array<string>,
+  testFile: string,
+  source: string,
+  snippet: string,
+) {
+  return ownershipAt(pkg, sources, testFile, source, snippet).owners
 }
 
 // The gap report's refusal of a run whose selected sources no oracle owns. A
@@ -55,6 +65,29 @@ describe(`gap report ownership through the call trees`, () => {
       expect(
         ownersAt(pkg, [`src/b.ts`], testFile, `src/b.ts`, `return 1`),
       ).toEqual(new Set([testFile]))
+      expect(
+        ownershipAt(pkg, [`src/b.ts`], testFile, `src/b.ts`, `return 1`).listed,
+      ).toEqual(new Set())
+      expect(
+        ownershipAt(pkg, [`src/a.ts`], testFile, `src/a.ts`, `return helper()`)
+          .listed,
+      ).toEqual(new Set([testFile]))
+    } finally {
+      rmSync(pkg, { recursive: true, force: true })
+    }
+  })
+
+  test(`a whole-file entry lists every function`, () => {
+    const pkg = makePackage({
+      'src/a.ts': `export function first() { return 1 }\nexport function second() { return 2 }\n`,
+      'tests/a.test.ts': `oracleProperty({ owns: ['src/a.ts'] })\n`,
+    })
+    try {
+      const testFile = join(pkg, `tests`, `a.test.ts`)
+      for (const snippet of [`return 1`, `return 2`])
+        expect(
+          ownershipAt(pkg, [`src/a.ts`], testFile, `src/a.ts`, snippet).listed,
+        ).toEqual(new Set([testFile]))
     } finally {
       rmSync(pkg, { recursive: true, force: true })
     }
@@ -102,7 +135,7 @@ describe(`gap report ownership through the call trees`, () => {
     }
   })
 
-  test(`static property reads and direct data entries leave sibling object-literal methods and arrows unowned`, () => {
+  test(`static property reads and direct data entries leave sibling object-literal methods and arrows uncovered`, () => {
     const source = [
       `const handlers = {`,
       `  initialize: (params: number) => params + 1,`,
@@ -136,7 +169,7 @@ describe(`gap report ownership through the call trees`, () => {
             `return params + 2`,
           ),
         ).toEqual(new Set([testFile]))
-        for (const unowned of [
+        for (const uncovered of [
           `params + 1`,
           `return params + 3`,
           `return params + 4`,
@@ -147,7 +180,7 @@ describe(`gap report ownership through the call trees`, () => {
               [`src/dispatch.ts`],
               testFile,
               `src/dispatch.ts`,
-              unowned,
+              uncovered,
             ),
           ).toEqual(new Set())
       } finally {
@@ -163,7 +196,7 @@ describe(`gap report ownership through the call trees`, () => {
     })
     try {
       const testFile = join(pkg, `tests`, `a.test.ts`)
-      for (const unowned of [
+      for (const uncovered of [
         `params + 1`,
         `return params + 2`,
         `return params + 3`,
@@ -175,7 +208,7 @@ describe(`gap report ownership through the call trees`, () => {
             [`src/dispatch.ts`],
             testFile,
             `src/dispatch.ts`,
-            unowned,
+            uncovered,
           ),
         ).toEqual(new Set())
     } finally {
@@ -240,7 +273,7 @@ describe(`gap report ownership through the call trees`, () => {
         expect(
           ownersAt(pkg, [`src/table.mjs`], testFile, `src/table.mjs`, snippet),
         ).toEqual(expected)
-      // Only `nested.v1` was indexed dynamically; sibling `nested.v2.other` stays unowned.
+      // Only `nested.v1` was indexed dynamically; sibling `nested.v2.other` stays uncovered.
       expect(
         ownersAt(
           pkg,
@@ -255,14 +288,14 @@ describe(`gap report ownership through the call trees`, () => {
     }
   })
 
-  // Owning a function owns its whole text: every function defined in it,
+  // Listing a function reaches its whole text: every function defined in it,
   // whether or not anything calls it (owners.mjs, maintainer decision
   // 2026-11-08), and not a function that only starts where it ends. A
   // recursive or mutually recursive tree ends, and owns each function once.
   // The mutation pass of #383 found no test of these: a walk that skipped
   // the functions defined inside an entry, or that had no `seen` set,
   // passed every owner.
-  test(`an owned function owns every function defined in it, called or not, and a recursive tree ends`, () => {
+  test(`a listed function reaches every function defined in it, called or not, and a recursive tree ends`, () => {
     const pkg = makePackage({
       'src/n.ts': [
         `export function outer(): number {`,
@@ -309,8 +342,16 @@ describe(`gap report ownership through the call trees`, () => {
       // A function in its text that no name refers to: a property of an
       // object that nothing names.
       expect(at(`=> 15`)).toEqual(owner)
+      for (const snippet of [`return 11`, `=> 12`, `=> 15`])
+        expect(
+          ownershipAt(pkg, [`src/n.ts`], testFile, `src/n.ts`, snippet).listed,
+        ).toEqual(owner)
       // `after` starts where `outer` ends, with no space between them.
       expect(at(`return 13`)).toEqual(new Set())
+      expect(
+        ownershipAt(pkg, [`src/n.ts`], testFile, `src/n.ts`, `return 13`)
+          .listed,
+      ).toEqual(new Set())
       expect(at(`false : even`)).toEqual(owner)
       expect(at(`: 14`)).toEqual(owner)
     } finally {

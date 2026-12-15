@@ -310,7 +310,7 @@ export function analyze(
     })
     declarations.set(file, entries)
   }
-  // A run that owns nothing would read every mutant as unowned, so it is
+  // A run that owns nothing would read every mutant as uncovered, so it is
   // refused here, once (maintainer decision, 2026-11-10).
   if (declarations.size === 0)
     throw new Refusal(
