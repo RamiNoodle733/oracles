@@ -101,6 +101,21 @@ import { instrument } from './schemata.mjs'
 import { Refusal } from './ending.mjs'
 import { typecheckOracleFiles } from './typecheck.mjs'
 import {
+  backstopMs,
+  callBudget,
+  changesNothing,
+  countedCopies,
+  countOnly,
+  cutByTime,
+  firstPassFiles,
+  judgingFiles,
+  lawCut,
+  mostCallsOf,
+  valueChangesOf,
+  workBudget,
+} from './plan.mjs'
+import { runPacked } from './schedule.mjs'
+import {
   baseOf,
   isWithin,
   posix,
@@ -189,15 +204,6 @@ function earlyVerdictsOf(capture, belongs = () => true) {
   }
   return early
 }
-// The least call budget a copy gets (capture-setup.mjs): mutation-helper calls
-// in one test before it counts as a loop that never ends. A file's budget is
-// a hundred times the most calls any of its unmutated tests made, if more.
-const CALL_FLOOR = 100_000
-// The least work (site evaluations) a mutant's copies may do together: the
-// larger of this and ten times their owner files' unmutated work (`workBudgetOf`).
-// It is the call floor: two copies that each stay inside their own call budget
-// can pass it together.
-const WORK_FLOOR = CALL_FLOOR
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 /** The host that a session directory names, if it names one. */
 function sessionHostOf(dir) {
@@ -269,6 +275,8 @@ const ownFiles = [
   `ending.mjs`,
   `typecheck.mjs`,
   `code-key.mjs`,
+  `plan.mjs`,
+  `schedule.mjs`,
   `../src/oracle-property.ts`,
 ].map((file) => join(here, file))
 
@@ -2546,16 +2554,6 @@ export default async (env) => {
     // The name a diagnostic line gives a unit: its file, spec and select.
     const labelOf = (file, spec, select) =>
       `${relativeWithin(pkg, file) ?? posix(file)} spec ${spec} select ${JSON.stringify(select ?? null)}`
-    // A copy cut by a clock or by its call count: its own run's timeout, or
-    // Vitest's own limit ("Test timed out"), which the copy outlived. Such a
-    // copy is never charged, and it ends the mutant's copies (the outcome rule,
-    // register 2026-11-14, `Deterministic cuts, outcome rule`).
-    const cutByTime = (unit) =>
-      unit.cause === `backstop` ||
-      (unit.tests ?? []).some(
-        (test) =>
-          test.state === `failed` && /Test timed out/.test(test.message),
-      )
     // A unit cut by the wall clock is not stored: a rerun on another machine
     // can finish it, so the daemon reruns it rather than reuse a backstop
     // decision (M, 2026-11-23; I8, I12). A count or state cut is stored.
@@ -2828,15 +2826,14 @@ export default async (env) => {
     const fileSeconds = new Map()
     // The most mutation-helper calls a file's unmutated tests made (filled once
     // the baseline has run, below): the call budget is a hundred times this.
-    const mostCalls = new Map()
-    const callBudgetFor = (file) =>
-      Math.max(CALL_FLOOR, 100 * (mostCalls.get(file) ?? 0))
+    let mostCalls = new Map()
+    const callBudgetFor = (file) => callBudget(mostCalls.get(file))
     // A copy's wall-clock backstop reports a gap and never decides a kill (M
     // 2026-11-23, "Backstops are fine, set high"). Its limit is the base,
     // `--hang-limit` (args.mjs BACKSTOP_BASE_MS, 60 s), plus 300 times the file's
     // unmutated seconds: the file's time at a scale of 100, the call budget over
     // the most calls (C 2026-11-30, "The backstop's margin is 3x over the legal
-    // maximum"). The budget is 100 times the most calls, or CALL_FLOOR when that is
+    // maximum"). The budget is 100 times the most calls, or the floor (plan.mjs CALL_FLOOR) when that is
     // larger. At 1,000 calls or more, a legal copy makes at most 100 times the
     // file's calls, so it takes about 100 times the file's call time if its calls
     // cost what they did unmutated, which 300 times the file's time covers. Below
@@ -2851,27 +2848,12 @@ export default async (env) => {
     // default (M 2026-11-30): a copy whose test passes it is cut by Vitest and is a
     // gap, never a kill.
     const limitFor = (file) =>
-      options.hangLimit + 3000 * (fileSeconds.get(file) ?? 10) * 100
+      backstopMs(options.hangLimit, fileSeconds.get(file))
     // A mutant's work budget (maintainer disposition G1, option A): the larger of
-    // WORK_FLOOR and ten times its owner files' unmutated work, in site
+    // the floor (plan.mjs WORK_FLOOR) and ten times its owner files' unmutated work, in site
     // evaluations, each file counted by its most-working unmutated test.
     const workBudgetOf = (files) =>
-      Math.max(
-        WORK_FLOOR,
-        10 * files.reduce((sum, file) => sum + (mostCalls.get(file) ?? 0), 0),
-      )
-    // A copy's work: the calls of its deterministic, unclocked tests
-    // (`baseline.work`, classify.mjs), so a row that a clock could move counts
-    // nothing.
-    const workOf = (unit) =>
-      cutByTime(unit)
-        ? 0
-        : (unit.rows ?? []).reduce(
-            (sum, [key, row]) =>
-              sum +
-              (baseline.work.has(key) && !row.clocked ? (row.calls ?? 0) : 0),
-            0,
-          )
+      workBudget(files.map((file) => mostCalls.get(file)))
     // A run cut off is still running, so its context is replaced; closing
     // it stops the worker.
     const replace = async (slot) => {
@@ -2903,24 +2885,49 @@ export default async (env) => {
       for (const end of ends) if (end.status === `rejected`) throw end.reason
       return ends.map((end) => end.value)
     }
-    // `after(index)` is more work for context `index` once its files ran.
-    const runAcross = async (files, pass, after = async () => {}) => {
-      const parts = contexts.map(() => [])
-      files.forEach((file, index) => parts[index % contexts.length].push(file))
-      const { units, rows, failed, failing, passing } = passOf(
-        await eachSlot(async (context, index) => {
-          const done = []
-          for (const file of parts[index])
-            done.push(await unit(context, file, `unmutated:${pass}`, true))
-          await after(index)
-          return done
-        }),
+    // Each file's last measured run time, in seconds, from the first pass.
+    const lastSeconds = new Map()
+    // What an item of a pass is expected to take, for the order of the work
+    // only (schedule.mjs): the file's run time in the first pass, else its
+    // newest stored run's, else unknown; a file's selection checks, that time
+    // for each of them.
+    const expectedSeconds = (pass) => (item) => {
+      const seconds =
+        lastSeconds.get(item.file) ??
+        store.get(idOf(item.file, `unmutated:${pass}`))?.variants[0]?.unit
+          ?.seconds
+      return seconds === undefined
+        ? undefined
+        : seconds * (item.checks ?? [1]).length
+    }
+    // One pass over the contexts: each file run unmutated, and `checks`, each
+    // a file's selection checks run as one batch. A free context takes the
+    // next item, so none waits while work does; the results keep the files'
+    // order (runPacked).
+    const runAcross = async (files, pass, checks = []) => {
+      const done = await runPacked(
+        [...files.map((file) => ({ file })), ...checks],
+        contexts.map((_, index) => index),
+        // A check whose caller has gone starts no more work: each item
+        // still queued ends at once, and the pass rejects.
+        (item, index) => {
+          stopIfGone()
+          return item.checks
+            ? checkSelections(item.checks, index)
+            : unit(contexts[index], item.file, `unmutated:${pass}`, true)
+        },
+        expectedSeconds(pass),
       )
-      for (const u of units)
+      const { units, rows, failed, failing, passing } = passOf([
+        done.slice(0, files.length),
+      ])
+      for (const u of units) {
         fileSeconds.set(
           u.file,
           Math.max(fileSeconds.get(u.file) ?? 0, u.duration ?? 0),
         )
+        lastSeconds.set(u.file, u.seconds)
+      }
       return {
         rows,
         units,
@@ -2953,7 +2960,7 @@ export default async (env) => {
       })
     // With --diff-base, the run judges only the mutants, operator and
     // authored, on lines changed since its commit, and says how many of the
-    // run's mutants those are; the baseline still runs every test file.
+    // run's mutants those are; the baseline is the run's without it.
     const diffs = new Map()
     // A mutant is on a changed line when any line from its first to its last
     // is in the diff (law 16).
@@ -2999,8 +3006,15 @@ export default async (env) => {
           ),
         )
     }
-    const selectedMutants = queue
-    const selectedAuthored = chosen
+    // The first pass runs only the owners of the mutants the run selects,
+    // operator and authored, before `--diff-base` narrows them: that option
+    // judges fewer mutants on the same baseline (law 16).
+    const owners = new Set([
+      ...queue.flatMap((mutant) => [...ownersOf(mutant)]),
+      ...chosen.flatMap(({ mutant, patched }) =>
+        patched ? [...owned.at(mutant.source, patched.position).owners] : [],
+      ),
+    ])
     let judgedOnly
     if (options.diffBase) {
       for (const mutant of queue)
@@ -3022,28 +3036,13 @@ export default async (env) => {
       )
       log(streamLine(`note`, judgedOnly))
     }
-    // With --only, the baseline runs only the owners of the selected mutants
-    // (maintainer disposition G5, 2026-11-11), operator and authored.
-    const selectedOwners =
-      options.only &&
-      new Set([
-        ...selectedMutants.flatMap((mutant) => [...ownersOf(mutant)]),
-        ...selectedAuthored.flatMap(({ mutant, patched }) =>
-          patched ? [...owned.at(mutant.source, patched.position).owners] : [],
-        ),
-      ])
-    // The first pass runs every test file, ordinary ones too, so the report
-    // leads with each file's result (the v20 freeze's one loop: test results
-    // and gaps together); with --only, the selected mutants' owners, and the
-    // ordinary files only with --ordinary. Ordinary files run again, and
-    // against mutants, only with --ordinary.
-    const firstFiles = [...fileSpecs.keys()]
-      .filter((file) =>
-        oracleFiles.has(file)
-          ? !selectedOwners || selectedOwners.has(file)
-          : !selectedOwners || options.ordinary,
-      )
-      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    // The ordinary files run only with --ordinary (plan.mjs `firstPassFiles`).
+    const firstFiles = firstPassFiles({
+      testFiles: [...fileSpecs.keys()],
+      oracleFiles,
+      owners,
+      ordinary: Boolean(options.ordinary),
+    })
     const first = await runAcross(firstFiles, 1)
     endPhase(`unmutated pass 1`, { files: firstFiles.length })
     if (profileFile)
@@ -3107,17 +3106,19 @@ export default async (env) => {
           `left out, failing with no mutant active: ${excluded.join(`, `)}`,
         ),
       )
+    const files = judgingFiles({
+      files: firstFiles,
+      oracleFiles,
+      failed: new Set(first.failed.keys()),
+      broken: new Set(firstFiles.filter(outsideTests)),
+      ordinary: Boolean(options.ordinary),
+    })
     for (const file of firstFiles)
-      if (
-        outsideTests(file) ||
-        (!oracleFiles.has(file) &&
-          (first.failed.has(file) || !options.ordinary))
-      ) {
+      if (!files.includes(file)) {
         fileSpecs.delete(file)
         for (const key of [...first.rows.keys()])
           if (fileOf(key) === file) first.rows.delete(key)
       }
-    const files = firstFiles.filter((file) => fileSpecs.has(file))
     // The tests of a file that a mutant must run: every test from the first
     // one that reached its site. A later test can see the mutant through
     // state that a reaching test changed, so only the tests before the
@@ -3177,22 +3178,18 @@ export default async (env) => {
           planned.set(selectionId(file, selection), { file, selection })
       }
     }
-    // Each context's share of the checks: contexts that run no second-pass
-    // file take theirs first.
-    const shares = contexts.map(() => [])
-    const byLoad = contexts
-      .map((_, index) => index)
-      .sort((a, b) => (a < files.length) - (b < files.length) || a - b)
-    ;[...planned.entries()].forEach(([id, item], i) =>
-      shares[byLoad[i % byLoad.length]].push({ id, ...item }),
-    )
-    const checkShare = async (index) => {
-      const share = shares[index]
-      if (share.length === 0) return
-      const slot = { context: contexts[index], index }
+    // The selection checks, one batch for each file's, run beside the second
+    // pass's files.
+    const checksOf = new Map()
+    for (const [id, item] of planned)
+      checksOf.set(item.file, [
+        ...(checksOf.get(item.file) ?? []),
+        { id, ...item },
+      ])
+    const checkSelections = async (checks, index) => {
       const runs = await unitsBatch(
-        slot,
-        share.map(({ file, selection }) => ({
+        { context: contexts[index], index },
+        checks.map(({ file, selection }) => ({
           file,
           spec: `selected`,
           mutant: null,
@@ -3201,14 +3198,18 @@ export default async (env) => {
           stopOnKill: false,
         })),
       )
-      share.forEach(({ id, selection }, i) =>
+      checks.forEach(({ id, selection }, i) =>
         selectionChecks.set(
           id,
           Promise.resolve(reproduces(selection, runs[i])),
         ),
       )
     }
-    const second = await runAcross(files, 2, checkShare)
+    const second = await runAcross(
+      files,
+      2,
+      [...checksOf.entries()].map(([file, checks]) => ({ file, checks })),
+    )
     endPhase(`unmutated pass 2`, {
       files: files.length,
       selections: planned.size,
@@ -3229,14 +3230,7 @@ export default async (env) => {
     // that changes no value in any of its owners' runs runs exactly as the
     // unmutated code does, as long as no nondeterministic test reaches it,
     // so its units are the unmutated ones and it needs no run of its own.
-    const valueChanges = new Map()
-    for (const rows of [first.rows, second.rows])
-      for (const [key, row] of rows) {
-        const file = fileOf(key)
-        if (!valueChanges.has(file)) valueChanges.set(file, new Set())
-        for (const number of row.infected ?? [])
-          valueChanges.get(file).add(number)
-      }
+    const valueChanges = valueChangesOf([first.rows, second.rows])
     const unmutatedUnits = new Map(first.units.map((u) => [u.file, u]))
     // Test-only (ORACLE_GAPS_TEST_STALE_RUNS=1 with --audit-reuse 1, README
     // "Test hooks"): a stored run of an operator mutant in an oracle file is
@@ -3251,42 +3245,15 @@ export default async (env) => {
         : unit
     }
     // Each file's call budget: a hundred times the most mutation-helper calls
-    // any of its unmutated tests made, in either run, and at least CALL_FLOOR
+    // any of its unmutated tests made, in either run, and at least plan.mjs's CALL_FLOOR
     // (G6). Every test counts, a clocked one too: a budget that left one out
     // would cut its copies at the floor. A copy past it is spinning
     // (capture-setup.mjs), which fails bounded work only by a count that
     // cannot follow the clock (`countOnly`).
-    for (const rows of [first.rows, second.rows])
-      for (const [key, row] of rows)
-        if (!row.background)
-          mostCalls.set(
-            fileOf(key),
-            Math.max(mostCalls.get(fileOf(key)) ?? 0, row.calls ?? 0),
-          )
-    // Count-only kills (M, 2026-11-16; v21.1 R19a): a spin kills only when the
-    // count that decided it could not follow the clock at all, that is, when
-    // its test's unmutated runs agreed, read no clock and made equal counts
-    // (`baseline.work`), and the copy had read none when it spun. A test that
-    // reads the clock anywhere in its run, after its work too, has no such
-    // count. Otherwise the spin names no test, and the mutant is a gap.
-    const countOnly = (u) =>
-      u?.cause === `spin` &&
-      !u.builtIn?.every((v) => !v.clocked && baseline.work.has(v.key))
-        ? { ...u, builtIn: undefined }
-        : u
-    // A count or state cut that a failing law caused, a spin or no progress (C
-    // 2026-11-23, "Count-cut label precedence", step 1; C 2026-11-24, "Every
-    // built-in cut by an excluded test ends the copy as a gap"): the mutant is
-    // blocked by that law, whatever a later copy would kill, and so no later
-    // copy runs (step 3 never sees it).
+    mostCalls = mostCallsOf([first.rows, second.rows])
+    // A count or state cut that a failing law caused blocks the mutant by that
+    // law, and no later copy runs (plan.mjs `lawCut`).
     const failingLaws = new Set([...first.failing.values()].flat())
-    const lawCut = (u) => u?.timedOut && failingLaws.has(u.spunBy)
-    const changesNothing = (mutant, targets) =>
-      targets.oracleTargets.every(
-        (file) =>
-          unmutatedUnits.has(file) &&
-          !valueChanges.get(file)?.has(mutant.number),
-      ) && targets.oracleKeys.every((key) => !nondeterministic.has(key))
     log(
       `oracle-gaps: progress unmutated: ${[...first.rows.values()].filter((r) => !r.background).length} tests in ${first.seconds.toFixed(1)}s and ${second.seconds.toFixed(1)}s; nondeterministic: ${nondeterministic.size}`,
     )
@@ -3334,7 +3301,8 @@ export default async (env) => {
       // A mutant's copies run in their owner files' order: the kill check reads
       // a copy's built-in verdict only as a count that the clock cannot reach
       // (`countOnly`). A failing law's copy is left out (`leftOut`).
-      outcomeOf([countOnly(u)], baseline.leftOut).outcome === `killed`
+      outcomeOf([countOnly(u, baseline.work)], baseline.leftOut).outcome ===
+        `killed`
     const runOwners = async (slot, states, filesOf, keysOf) => {
       const active = states.filter((st) => !st.done)
       const requests = []
@@ -3377,70 +3345,29 @@ export default async (env) => {
         requests,
         (request, found) => !killedBefore(request, found),
       )
+      // Each mutant's copies that count, in its files' order (plan.mjs
+      // `countedCopies`): a copy its batch skipped runs again here.
       for (const st of active) {
-        const files = filesOf(st)
-        // The mutant's copies in their files' order, judged by count: each copy's
-        // work is added, and once the sum passes the work budget, that copy's
-        // own verdicts do not count and no later copy runs: that copy fails
-        // bounded work instead (below).
-        const budget = workBudgetOf(files)
-        let work = 0
-        for (const [i, request] of requests.entries()) {
-          if (request.st !== st) continue
-          // A copy its batch skipped (an earlier copy killed the mutant) runs
-          // again through unitsBatch, while no kill is in hand.
-          if (got[i]?.skipped) {
-            if (st.units.some(kills)) break
-            got[i] = (await unitsBatch(slot, [request], () => true))[0]
-          }
-          // A kill earlier in the mutant's files leaves a file without a unit.
-          // Any other missing unit stops the run.
-          if (got[i] === undefined || got[i].skipped) {
-            if (st.units.some(kills)) break
-            throw new Error(
-              `${st.mutant.id}: ${relative(request.file)} has no unit and no earlier kill`,
-            )
-          }
-          // A spin judges only by a count that cannot follow the clock.
-          got[i] = countOnly(got[i])
-          if (lawCut(got[i])) {
-            st.units.push(got[i])
-            break
-          }
-          // A copy cut by the backstop is a timeout, uncharged, and no
-          // later copy runs (the outcome rule).
-          if (cutByTime(got[i])) {
-            st.units.push(got[i])
-            break
-          }
-          work += workOf(got[i])
-          // The copy whose work passes the budget fails bounded work on the
-          // routes of its tests that did counted work; its own verdicts do not
-          // count, and no later copy runs.
-          if (work > budget) {
-            evidence.budget += 1
-            st.units.push({
-              file: request.file,
-              timedOut: true,
-              seconds: 0,
-              cause: `work budget`,
-              builtIn: (got[i].rows ?? [])
-                .filter(
-                  ([key, row]) =>
-                    baseline.work.has(key) &&
-                    !row.clocked &&
-                    (row.calls ?? 0) > 0,
-                )
-                .map(([key, row]) => ({
-                  test: key.split(` > `).slice(1).join(` > `),
-                  route: row.route,
-                })),
-            })
-            break
-          }
-          st.units.push(got[i])
-          if (kills(got[i])) break
-        }
+        const mine = requests.flatMap((request, i) =>
+          request.st === st ? [i] : [],
+        )
+        const counted = await countedCopies(
+          mine.map((i) => ({ file: requests[i].file, unit: got[i] })),
+          {
+            budget: workBudgetOf(filesOf(st)),
+            work: baseline.work,
+            failingLaws,
+            kills,
+            rerun: async (index) =>
+              (await unitsBatch(slot, [requests[mine[index]]], () => true))[0],
+          },
+        )
+        if (counted.missing !== undefined)
+          throw new Error(
+            `${st.mutant.id}: ${relative(requests[mine[counted.missing]].file)} has no unit and no earlier kill`,
+          )
+        if (counted.overBudget) evidence.budget += 1
+        st.units.push(...counted.units)
         st.done = true
       }
     }
@@ -3451,7 +3378,13 @@ export default async (env) => {
         const listed = ownershipOf(mutant).listed
         const targets = targetsOf(mutant, baseline, owners, oracleFiles)
         const decided = owners.size === 0 || targets.oracleTargets.length === 0
-        const unchanged = !decided && changesNothing(mutant, targets)
+        const unchanged =
+          !decided &&
+          changesNothing(mutant.number, targets, {
+            unmutated: unmutatedUnits,
+            valueChanges,
+            nondeterministic,
+          })
         if (unchanged) evidence.unchanged += 1
         return {
           mutant,
@@ -3706,7 +3639,7 @@ export default async (env) => {
         // the tests and laws in report order (classify.mjs `inReportOrder`), so
         // they are listed alike in every run (law 9). A spin judges only by a
         // count that cannot follow the clock.
-        job.units[target] = countOnly(got)
+        job.units[target] = countOnly(got, baseline.work)
         serve[slot.index] = undefined
         invalidateChanged([job.path], slot.context)
       }
@@ -3715,7 +3648,7 @@ export default async (env) => {
       // A failing law's cut ends the copies after it, as it does an operator
       // mutant's (C 2026-11-23, "Count-cut label precedence", step 1): a kill
       // in a later owner's copy does not decide, while one before it did.
-      const cut = job.units.findIndex(lawCut)
+      const cut = job.units.findIndex((u) => lawCut(u, failingLaws))
       const units = cut < 0 ? job.units : job.units.slice(0, cut + 1)
       Object.assign(
         job.result,

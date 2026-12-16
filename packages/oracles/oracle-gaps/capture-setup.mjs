@@ -333,6 +333,13 @@ function foldChildren() {
   let text
   let fd
   try {
+    // Sized before it is opened: most copies start no process, so the log
+    // does not exist, and a failed open throws, on every read the copy
+    // records. The original statSync (inputs.mjs) records no read.
+    const found = globalThis.__oracleGapsOriginalFs.statSync(childLog, {
+      throwIfNoEntry: false,
+    })
+    if (found === undefined || found.size <= childRead) return
     fd = openSync(childLog, `r`)
     const size = fstatSync(fd).size
     if (size <= childRead) return

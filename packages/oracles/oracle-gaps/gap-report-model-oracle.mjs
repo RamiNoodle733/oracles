@@ -6210,7 +6210,27 @@ const ownsAnyFunction = (plan, file) => {
     plan.functions.some((fn) => [...ownedBy(fn.id)].includes(file))
   )
 }
+// The test files the baseline runs (law 14): each oracle file that owns a
+// mutant of the run, operator or authored, and the ordinary file only with
+// `--ordinary`. An oracle file that owns none of them cannot judge any, so it
+// does not run (decision by Kyle Mathews, 2026-12-15).
+const baselineRuns = (plan) => {
+  const ownedBy = ownersOf(plan)
+  const ids = [
+    ...sitesOf(plan).map((site) => site.fnId),
+    ...plan.authoredList.filter((a) => a.applies).map((a) => a.fn),
+  ]
+  const owning = new Set(ids.flatMap((id) => [...ownedBy(id)]))
+  return new Set([
+    ...oracleFilesOf(plan).filter((file) => owning.has(file)),
+    ...(plan.ordinary ? [`c`] : []),
+  ])
+}
 function blockingOf(plan) {
+  const runs = baselineRuns(plan)
+  return failingFilesOf(plan).filter((f) => runs.has(f.file))
+}
+function failingFilesOf(plan) {
   if (plan.fault === `setupThrows`)
     return [
       ...oracleFilesOf(plan).map((file) => ({ file })),
@@ -6338,35 +6358,38 @@ function frameworkTestsOf(plan) {
  */
 function baselineOf(plan) {
   const failing = blockingOf(plan)
-  return [...oracleFilesOf(plan), `c`].map((file) => {
-    // File a's tests beyond the plan's run in every baseline too: the mid-run
-    // edit test, and the one that writes to the console streams.
-    const own =
-      plan.tests.filter((t) => t.file === file).length +
-      (plan.midrun && file === plan.midrunBy ? 1 : 0) +
-      (file === `a` && plan.consoleOutput ? 1 : 0)
-    const entry = failing.find((f) => f.file === file)
-    const loads =
-      entry === undefined || entry.laws !== undefined || entry.broken === true
-    // The failing owner's suite holds two tests and a third of its name, and
-    // the failing law is one test more; a `beforeAll` that throws skips it.
-    const owner = plan.fault === `brokenOwner` && file === `b`
-    const law = loads && holdsFailingLaw(plan, file)
-    const skippedLaw = law && plan.failingLawHook === `beforeAll`
-    const ran = own + (owner ? 3 : 0) + (law && !skippedLaw ? 1 : 0)
-    return {
-      file: `tests/${file}.test.ts`,
-      ordinary: file === `c`,
-      ran,
-      skipped: ran === 0 && !skippedLaw ? 1 : 0,
-      failed: entry?.failed ?? 0,
-      loads,
-      fails: entry !== undefined,
-      test: entry?.test,
-      error: entry?.error,
-      hook: entry?.hook,
-    }
-  })
+  const runs = baselineRuns(plan)
+  return [...oracleFilesOf(plan), `c`]
+    .filter((file) => runs.has(file))
+    .map((file) => {
+      // File a's tests beyond the plan's run in every baseline too: the mid-run
+      // edit test, and the one that writes to the console streams.
+      const own =
+        plan.tests.filter((t) => t.file === file).length +
+        (plan.midrun && file === plan.midrunBy ? 1 : 0) +
+        (file === `a` && plan.consoleOutput ? 1 : 0)
+      const entry = failing.find((f) => f.file === file)
+      const loads =
+        entry === undefined || entry.laws !== undefined || entry.broken === true
+      // The failing owner's suite holds two tests and a third of its name, and
+      // the failing law is one test more; a `beforeAll` that throws skips it.
+      const owner = plan.fault === `brokenOwner` && file === `b`
+      const law = loads && holdsFailingLaw(plan, file)
+      const skippedLaw = law && plan.failingLawHook === `beforeAll`
+      const ran = own + (owner ? 3 : 0) + (law && !skippedLaw ? 1 : 0)
+      return {
+        file: `tests/${file}.test.ts`,
+        ordinary: file === `c`,
+        ran,
+        skipped: ran === 0 && !skippedLaw ? 1 : 0,
+        failed: entry?.failed ?? 0,
+        loads,
+        fails: entry !== undefined,
+        test: entry?.test,
+        error: entry?.error,
+        hook: entry?.hook,
+      }
+    })
 }
 
 // The faults the analysis refuses before it reads ownership: their plans may

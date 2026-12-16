@@ -330,7 +330,7 @@ optimization project.
   never the code's algorithm, even when the docs describe that algorithm.
   Give each law a calibration: a wrong answer the check must reject.
 - **Run the oracles only through the gap check, never Vitest alone.** It
-  prints each test file's result first, then each gap as it is judged, and
+  prints each owner file's result first, then each gap as it is judged, and
   ends with one `oracle-gaps: done` line. A run
   can take minutes: start it in the background with output to a log at a
   path of its own (never a fixed path under `/tmp`), and read the new lines
@@ -481,8 +481,9 @@ kill until the check rejects the recorded error.
 ## 7. Run the gap check
 
 The gap check is also how you run the oracles. Every line it prints
-starts with `oracle-gaps: <kind>`. It runs every test file first and prints
-one line for each (`oracle-gaps: baseline pass <file>: …`, or `baseline
+starts with `oracle-gaps: <kind>`. It first runs the oracle files that own
+the `--source` code (ordinary tests only with `--ordinary`) and prints one
+line for each (`oracle-gaps: baseline pass <file>: …`, or `baseline
 fail <file>`, followed by indented lines with the failing law, its
 counterexample, and a replay command), then one decisive line: `baseline all
 <n> oracle files pass`, or `baseline <k> of <n> oracle files failed

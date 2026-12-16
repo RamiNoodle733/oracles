@@ -145,7 +145,7 @@ jobs:
             exec pnpm run test:oracle-gaps:transport
           fi
           if [ "$SHARD" = 4 ]; then
-            exec pnpm exec vitest --run --config oracle-gaps/vitest.config.mjs gap-report-classify gap-report-probe-form gap-report-mutant-validity gap-report-path-spelling gap-report-static-oracle-dispatch gap-report-subprocess gap-report-path-operations gap-report-session gap-report-capture gap-report-analysis-termination gap-report-runtime-source gap-report-native-telemetry gap-report-native-preload gap-report-declarations
+            exec pnpm exec vitest --run --config oracle-gaps/vitest.config.mjs gap-report-classify gap-report-probe-form gap-report-mutant-validity gap-report-path-spelling gap-report-static-oracle-dispatch gap-report-subprocess gap-report-path-operations gap-report-session gap-report-capture gap-report-analysis-termination gap-report-runtime-source gap-report-native-telemetry gap-report-native-preload gap-report-declarations gap-report-schedule gap-report-plan gap-report-copies
           fi
           pnpm exec vitest --run --config oracle-gaps/vitest.config.mjs gap-report-static -t "$(node scripts/pr-shards.mjs pattern oracle-gaps-static "$SHARD")"
         working-directory: packages/oracles
@@ -317,7 +317,7 @@ jobs:
       - run: pnpm --filter @tanstack/oracles run build
       - name: Gap report oracles
         working-directory: packages/oracles
-        run: pnpm exec vitest --run --config oracle-gaps/vitest.config.mjs gap-report-classify gap-report-probe-form gap-report-mutant-validity gap-report-path-spelling gap-report-static-oracle-dispatch gap-report-subprocess gap-report-path-operations gap-report-session gap-report-capture gap-report-analysis-termination gap-report-runtime-source gap-report-native-telemetry gap-report-native-preload
+        run: pnpm exec vitest --run --config oracle-gaps/vitest.config.mjs gap-report-classify gap-report-probe-form gap-report-mutant-validity gap-report-path-spelling gap-report-static-oracle-dispatch gap-report-subprocess gap-report-path-operations gap-report-session gap-report-capture gap-report-analysis-termination gap-report-runtime-source gap-report-native-telemetry gap-report-native-preload gap-report-schedule gap-report-plan gap-report-copies
   # The gap CLI's runs on a fixture, which run mutants, are in the weekly
   # workflow (gap-e2e-weekly.yml, #420): they are too slow for a pull request.
   # This job keeps the Windows checks that run no mutant: the CLI's refusal of

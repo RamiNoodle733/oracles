@@ -38,7 +38,7 @@ optimization project.
   never the code's algorithm, even when the docs describe that algorithm.
   Give each law a calibration: a wrong answer the check must reject.
 - **Run the oracles only through the gap check, never Vitest alone.** It
-  prints each test file's result first, then each gap as it is judged, and
+  prints each owner file's result first, then each gap as it is judged, and
   ends with one `oracle-gaps: done` line. A run
   can take minutes: start it in the background with output to a log at a
   path of its own (never a fixed path under `/tmp`), and read the new lines

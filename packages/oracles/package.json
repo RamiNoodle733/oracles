@@ -74,7 +74,7 @@
     "test": "vitest --run",
     "test:oracle-framework": "vitest --run --config vitest.oracle-framework.config.mjs",
     "test:oracle-gaps": "vitest --run --config oracle-gaps/vitest.config.mjs",
-    "test:oracle-gaps:fast": "vitest --run --config oracle-gaps/vitest.config.mjs gap-report-static gap-report-classify gap-report-probe-form gap-report-mutant-validity gap-report-path-spelling gap-report-subprocess gap-report-path-operations gap-report-session gap-report-capture gap-report-analysis-termination gap-report-runtime-source gap-report-native-telemetry gap-report-native-preload gap-report-declarations",
+    "test:oracle-gaps:fast": "vitest --run --config oracle-gaps/vitest.config.mjs gap-report-static gap-report-classify gap-report-probe-form gap-report-mutant-validity gap-report-path-spelling gap-report-subprocess gap-report-path-operations gap-report-session gap-report-capture gap-report-analysis-termination gap-report-runtime-source gap-report-native-telemetry gap-report-native-preload gap-report-declarations gap-report-schedule gap-report-plan gap-report-copies",
     "test:oracle-gaps:shards": "node scripts/e2e-shards.mjs check",
     "test:pr-shards": "node scripts/pr-shards.mjs check",
     "typecheck": "tsc --noEmit",

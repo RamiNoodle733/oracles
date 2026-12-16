@@ -17,8 +17,9 @@
 //    tree only supplies more mutants the property may kill (owners.mjs). A declaration that
 //    names nothing or is not a literal list refuses the run, because it would
 //    hide gaps.
-// 3. Runs every test file with no mutant active, the oracle files twice
-//    (with --only, only the selected mutants' owners). Each test reports the
+// 3. Runs the oracle files that own the selected mutants with no mutant
+//    active, twice (plan.mjs `firstPassFiles`); ordinary test files run
+//    only with --ordinary. Each test reports the
 //    mutation sites it reached, the outcomes each `if` took, the values it
 //    asserted on and observed, its registered route, and its law verdicts
 //    (capture-setup.mjs). A test whose values differ between the runs is

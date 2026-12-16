@@ -17,7 +17,7 @@ pnpm exec oracle-gaps --package <package-dir> --source <src/file.ts> --seed <n>
 
 ## Read the baseline first
 
-- Each test file’s result, failing law, counterexample and replay command.
+- The result of each test file that ran, its failing law, counterexample and replay command. Only the oracle files that own the selected mutants run, and the ordinary test files only with `--ordinary`.
 - A failing law is left out of judging; passing tests in the same file still judge mutants. A broken owner file judges nothing.
 - Mutants reached only by failing laws or broken owner files are blocked, and the report is provisional.
 - Distinguish setup refusal, an oracle disagreement and a production defect.

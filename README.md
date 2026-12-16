@@ -85,8 +85,8 @@ For npm releases, see [the release instructions](RELEASING.md).
   still decides. `--first-limit` and `--mutant-limit` are retired: they are
   checked and noted, and change nothing.
 
-  The report, on stdout and in `summary.md`, leads with the baseline: each
-  test file's result with its test counts (ordinary files too), and for a
+  The report, on stdout and in `summary.md`, leads with the baseline: the
+  result of each test file that ran, with its test counts, and for a
   failing file its failing test, its error, the law and counterexample of a
   law violation, and a `replay:` command. A test of an oracle file that
   fails with no mutant active (a failing law) judges nothing: it is left
@@ -100,9 +100,13 @@ For npm releases, see [the release instructions](RELEASING.md).
   kills, is a `blocked` gap whose directive names what it waits for. A
   `blocked` line names each failing law by its file and test names (or a
   broken file by its path), `results.json` lists each failing file's
-  `laws`, and the report says it is provisional. With
-  `--only <id,...>`, the baseline runs only the owners of the selected
-  mutants. `--only` takes a comma list of ids or one mutant's key, and each
+  `laws`, and the report says it is provisional. The baseline runs only
+  the oracle files that own the selected mutants, and the ordinary test
+  files only with `--ordinary`. An oracle file that owns none of that code
+  does not run, and its result is not in the report: to get the result of
+  every oracle file, give `--source` every file that the oracles own. With
+  `--only <id,...>`, the selected mutants, and so their owners, are fewer.
+  `--only` takes a comma list of ids or one mutant's key, and each
   `--only` adds its values; `--gaps-of <dir>` selects the gaps of the check whose output
   directory is `<dir>`, by their keys, so a rerun after closing gaps judges
   only those. A `crashed` gap is not a kill: production threw where no law
