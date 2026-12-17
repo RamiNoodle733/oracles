@@ -58,6 +58,9 @@ export const usage = `Usage: oracle-gaps --package <dir> [--source <src/x.ts,...
   [--tsconfig <file>] [--hang-limit <ms>] [--first-limit <ms>]
   [--mutant-limit <ms>] [--audit-reuse <fraction>]
   oracle-gaps --stop-daemon --package <dir>
+  oracle-gaps start --package <dir> --source <src/x.ts,...> [check options]
+  oracle-gaps watch --log <path> [--pid <n>] [--from-line <n>]
+  oracle-gaps stop --pid <n> [--log <path>]
   oracle-gaps --help
 
 Defaults: --env-prefix ORACLE; --test-timeout 65000 (Vitest's per-test limit,
@@ -84,6 +87,26 @@ from the evidence store again, from fresh runs, and reports any whose outcome
 differs (1 judges every such mutant); the report gives the fresh outcome.
 Retired: --first-limit and --mutant-limit are checked and print a note, and
 change nothing. A copy has no first budget, and a mutant's work budget bounds it.
+
+Background runs (start, watch, stop): start runs the same check detached from
+the caller's shell, with its stderr in a log of its own (every line of the
+run's stream is written there once), and prints one line, \`oracle-gaps:
+started pid=<n> log=<path>\` once the run runs. A run through the daemon
+(\`--daemon\`) writes its lines only when the daemon replies, so its watch
+reports everything at once. stop ends that run and every process it started,
+on every platform, by the pid start printed or by the log it printed (a pid
+file beside the log records the run, and a pid given beside a log that names
+another run refuses), and waits for the tree to end; a pid that runs but
+cannot be signalled fails. watch blocks until the log holds
+a line to act on — a failing oracle of the baseline (\`baseline fail\`), the
+baseline's decisive failing line (\`baseline <k> of <n> oracle file(s)
+failed\`), \`blocked\`, a \`gap\`, or \`done\` — at or after the line the
+log's cursor file (\`<log>.cursor\`) names or \`--from-line\` gives (the
+cursor still moves past what the call returns), prints each with its line
+number, and keeps the next line in the cursor file; it never returns for
+\`progress\` or \`busy\` heartbeats, and when the run (\`--pid\`, the pid
+start printed) ends without writing \`done\`, it says so on stderr and
+exits 1.
 
 The paths in --source, --config, and --tsconfig are relative to --package.
 Without --config, the run loads the Vitest config that Vitest discovers for

@@ -1,4 +1,4 @@
-<!-- BEGIN @tanstack/oracles (template 5) -->
+<!-- BEGIN @tanstack/oracles (template 7) -->
 
 ## Oracle tests
 
@@ -40,10 +40,14 @@ optimization project.
 - **Run the oracles only through the gap check, never Vitest alone.** It
   prints each owner file's result first, then each gap as it is judged, and
   ends with one `oracle-gaps: done` line. A run
-  can take minutes: start it in the background with output to a log at a
-  path of its own (never a fixed path under `/tmp`), and read the new lines
-  every few seconds, acting on a failure first. Stop a
-  run only by the process ID you recorded, never by name.
+  can take minutes: run it in the background with `oracle-gaps start` (it
+  prints the run's pid and its own log's path) and wait with `oracle-gaps
+watch --log <path> --pid <n>`, which blocks until a line to act on
+  arrives (a failing oracle of the baseline, the baseline's decisive line,
+  `blocked`, a `gap`, or `done`) or the run ends, acting on a failure
+  first. Never poll the log on a tight timer or a scheduled-wakeup loop,
+  and do not wake on `progress` or `busy` lines. Stop a run only with
+  `oracle-gaps stop --pid <n>`, the pid `start` printed, never by name.
 - **Green is not done.** A gap is a change to code a property lists that no
   law notices. Code no property lists is uncovered design: report it and ask
   whether to design it now. Never narrow an `owns` list to remove a gap.

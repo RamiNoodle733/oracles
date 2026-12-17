@@ -13,3 +13,4 @@ coverage
 .oracle-gaps/
 .oracle-gaps-*
 /part-reach-scratch-*/
+packages/oracles/out/

@@ -115,6 +115,18 @@
 //                              the one Vitest discovers; the baseline names
 //                              the config it loaded, or says it found none)
 //   oracle-gaps --stop-daemon --package <dir>
+//   oracle-gaps start --package <dir> --source <src/x.ts,...>
+//     [the check's own options]  (runs the check detached from the caller's
+//                              shell, its output in a log of its own; prints
+//                              one line, oracle-gaps: started pid=<n> log=<path>)
+//   oracle-gaps watch --log <path> [--pid <n>] [--from-line <n>]
+//                            (blocks until the log holds a line to act on —
+//                              a failing oracle of the baseline, the baseline's
+//                              decisive line, blocked, a gap, or done — or the
+//                              run --pid names has ended; never progress or
+//                              busy heartbeats)
+//   oracle-gaps stop --pid <n>  (ends the background run and every process
+//                              it started, on every platform)
 //   oracle-gaps --help      (prints the usage text, args.mjs)
 // Every line the CLI writes for a check starts with `oracle-gaps: ` and its
 // kind (stream.mjs), and the last is `oracle-gaps: done <status>`.
@@ -193,6 +205,9 @@ const { parseArgs, usage } = await import(`./args.mjs`)
 const { endRun, Refusal } = await import(`./ending.mjs`)
 // ending.mjs loads stream.mjs, so this import costs no load of its own.
 const { escapeControls, streamLine } = await import(`./stream.mjs`)
+// watch.mjs holds the background subcommands and the cross-OS tree stop this
+// run's own path uses; its modules are loaded already here.
+const { signalTree } = await import(`./watch.mjs`)
 
 // How long the group has to end after a stop signal before it is killed.
 const STOP_GRACE_MS = 2000
@@ -608,29 +623,6 @@ function superviseRun(out, pkg) {
 }
 
 /**
- * Signals the process tree of `pid`: its process group on POSIX, where the
- * run's workers are members. win32 has no groups and no signal a process can
- * be sent to end its tree, so there taskkill ends it, and signal 0 asks
- * whether the process runs. False when no process is left.
- */
-function signalTree(pid, signal) {
-  if (process.platform !== `win32`) {
-    try {
-      process.kill(-pid, signal)
-      return true
-    } catch {
-      return false
-    }
-  }
-  if (signal === 0) return alive(pid)
-  return (
-    spawnSync(`taskkill`, [`/T`, `/F`, `/PID`, String(pid)], {
-      stdio: `ignore`,
-    }).status === 0
-  )
-}
-
-/**
  * The run's side of the tree: once the CLI that started it is gone, the run
  * kills its tree, itself included.
  */
@@ -942,4 +934,17 @@ async function run() {
   }
 }
 
-if (main) await run()
+if (main) {
+  // The background subcommands (watch.mjs) take no part in a check's own
+  // path: no supervisor, no stream log, no daemon. They are dispatched after
+  // the stop handlers, like every module load (review of #57, P1).
+  const subcommand = process.argv[2]
+  if (
+    subcommand === `start` ||
+    subcommand === `watch` ||
+    subcommand === `stop`
+  ) {
+    const { runSubcommand } = await import(`./watch.mjs`)
+    await runSubcommand(subcommand, process.argv.slice(3))
+  } else await run()
+}

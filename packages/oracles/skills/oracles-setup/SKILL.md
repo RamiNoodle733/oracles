@@ -291,7 +291,7 @@ On an upgrade, replace everything between the markers and keep the rest
 of the file.
 
 ```md
-<!-- BEGIN @tanstack/oracles (template 5) -->
+<!-- BEGIN @tanstack/oracles (template 7) -->
 
 ## Oracle tests
 
@@ -332,10 +332,14 @@ optimization project.
 - **Run the oracles only through the gap check, never Vitest alone.** It
   prints each owner file's result first, then each gap as it is judged, and
   ends with one `oracle-gaps: done` line. A run
-  can take minutes: start it in the background with output to a log at a
-  path of its own (never a fixed path under `/tmp`), and read the new lines
-  every few seconds, acting on a failure first. Stop a
-  run only by the process ID you recorded, never by name.
+  can take minutes: run it in the background with `oracle-gaps start` (it
+  prints the run's pid and its own log's path) and wait with `oracle-gaps
+watch --log <path> --pid <n>`, which blocks until a line to act on
+  arrives (a failing oracle of the baseline, the baseline's decisive line,
+  `blocked`, a `gap`, or `done`) or the run ends, acting on a failure
+  first. Never poll the log on a tight timer or a scheduled-wakeup loop,
+  and do not wake on `progress` or `busy` lines. Stop a run only with
+  `oracle-gaps stop --pid <n>`, the pid `start` printed, never by name.
 - **Green is not done.** A gap is a change to code a property lists that no
   law notices. Code no property lists is uncovered design: report it and ask
   whether to design it now. Never narrow an `owns` list to remove a gap.
@@ -499,38 +503,66 @@ out-of-memory run, with the remedy), or `done stopped`. Use it instead of
 running Vitest on its own, so that every run gives you the test results
 and the gaps together.
 
-**Act on results as they arrive.** A run can take minutes, and your shell
-may hand you its output only when it ends. So start it in the background
-with its output going to a log file, and every few seconds read the lines
-that are new since you last looked, for example with:
+**Act on results as they arrive — without polling loops.** A run can take
+minutes, and your shell may hand you its output only when it ends. The CLI's
+own background subcommands work the same on macOS, Linux, and Windows
+(PowerShell, cmd, and Git Bash alike) and never wake you on a timer, a
+repeating `sleep` loop, or `progress` / `busy` heartbeat lines:
+
+- Start the check detached, with its stdout and stderr in a log of its own.
+  The arguments are the check's own, and are validated before anything
+  starts, so a bad argument refuses here the same way a foreground run's
+  does. It prints one line with the run's process id and the log's path:
 
 ```sh
-grep -n '^oracle-gaps: \(baseline\|blocked\|gap\|busy\|done\)' "$LOG"
+oracle-gaps start --package <package dir> --source <src/file.ts> --seed <n>
+# oracle-gaps: started pid=<pid> log=<log>
 ```
 
-The run is over when the `done` line appears. Act on a `baseline fail` or `blocked` line first: fix that oracle, because the
-mutants it owns cannot be judged. Then start on the first gaps while the
-run goes on. Stop the run early only when it is clearly wrong, for example
-a gap count far beyond what the oracle owns. Record the run's process ID
-when you start it (`$!`), and stop it by that ID. Never stop it by name
-(`pkill -f oracle-gaps`, `killall`): that kills every matching process on
-the machine, including other people's and other agents' runs.
-
-Other agents may run the gap check on the same machine at the same time, so
-give each run's log a path of its own. Never use a fixed path under `/tmp`
-for a log, or for a file that points to one (`/tmp/oracle-gaps.log`): two
-runs would write to the same file, and each agent would read the other's
-results. Make the path unique, and keep it in a shell variable:
+- In a background call, block until a line to act on arrives — a `baseline
+fail`, the decisive `baseline <k> of <n> oracle files failed`, `blocked`,
+  `gap `, or `done` — or the run ends without one. If your harness has a
+  streaming `Monitor` tool, you can filter it to those lines (and watch for
+  process exit so a crash before `done` still wakes you) instead; otherwise:
 
 ```sh
-LOG=$(mktemp "${TMPDIR:-/tmp}/oracle-gaps-$(basename "$PWD").XXXXXX")
-npx oracle-gaps … > "$LOG" 2>&1 &
-PID=$!
+oracle-gaps watch --log "$LOG" --pid "$PID"
 ```
 
-If your shell does not keep variables between commands, write the path and
-the process ID to a file in the probe's scratch directory (its `mktemp -d`
-directory), never to a shared fixed path.
+`watch` exits 0 and prints each new actionable line as `<line>: <text>`.
+A cursor file beside the log (`<log>.cursor`) keeps the next line between
+calls, so calling `watch` again continues where it left off; `--from-line
+  <n>` starts that call at n instead (the cursor still moves past what the
+call returns). When the run dies before writing `done`, it exits 1 with
+`oracle-gaps: watch exited without done` on stderr.
+
+- Stop the run — the whole process tree, on every platform — by the pid
+  `start` printed, or by the log it printed (the pid file `start` recorded
+  beside it names the run, so a copied pid cannot end a stranger's
+  process). Never stop it by name (`pkill -f oracle-gaps`, `killall`): that
+  kills every matching process on the machine, including other people's and
+  other agents' runs:
+
+```sh
+oracle-gaps stop --pid "$PID"
+oracle-gaps stop --log "$LOG"
+```
+
+When `watch` exits, read the new lines from the log (starting where `watch`
+said), act on a `baseline fail` or `blocked` line first — the mutants that
+oracle owns cannot be judged until it passes — then start on the first gaps
+while the run goes on. If `done` has not appeared, call `watch` again; if the
+run exited without it, inspect the log, handle the failure, and do not
+re-arm the watch. Use `busy` and `progress` lines only when diagnosing a
+stuck run, never as wakeup triggers. The run is over when the `done` line
+appears. Stop it early only when it is clearly wrong, for example a gap
+count far beyond what the oracle owns.
+
+Each run's log is a file of its own under the OS temp directory, so two
+runs — including two agents' — never share one, and nothing is left in the
+repository. If your shell does not keep variables between commands, write
+the pid and the log path to a file in the probe's scratch directory (its
+`mktemp -d` directory), never to a shared fixed path.
 
 Run the gap check on affected owned code and every changed source file,
 including files no oracle lists. Pass an unlisted file with at least one owned

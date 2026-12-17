@@ -139,13 +139,20 @@ jobs:
       # subprocess protocol oracle and the owns reader's oracle also run there. The dispatch oracle is outside the static shards' name patterns, so it
       # runs whole here. Packed with the first static shard, that job ran
       # 8m10s and 9m08s on #122's CI, within a minute of the limit, so it
-      # runs apart.
+      # runs apart. The fourth shard also witnesses the background
+      # subcommands on POSIX (windows-witness.mjs is Node; windows-gap-cli
+      # runs the same witness on windows-latest): the launcher they replaced
+      # was POSIX-only, so its POSIX behavior needs a repeatable witness
+      # too.
       - run: |
           if [ "$SHARD" = 5 ]; then
             exec pnpm run test:oracle-gaps:transport
           fi
           if [ "$SHARD" = 4 ]; then
-            exec pnpm exec vitest --run --config oracle-gaps/vitest.config.mjs gap-report-classify gap-report-probe-form gap-report-mutant-validity gap-report-path-spelling gap-report-static-oracle-dispatch gap-report-subprocess gap-report-path-operations gap-report-session gap-report-capture gap-report-analysis-termination gap-report-runtime-source gap-report-native-telemetry gap-report-native-preload gap-report-declarations gap-report-schedule gap-report-plan gap-report-copies
+            pnpm exec vitest --run --config oracle-gaps/vitest.config.mjs gap-report-classify gap-report-probe-form gap-report-mutant-validity gap-report-path-spelling gap-report-static-oracle-dispatch gap-report-subprocess gap-report-path-operations gap-report-session gap-report-capture gap-report-analysis-termination gap-report-runtime-source gap-report-native-telemetry gap-report-native-preload gap-report-declarations gap-report-schedule gap-report-plan gap-report-copies gap-report-watch
+            pnpm --filter @tanstack/oracles run build
+            node scripts/windows-witness.mjs background "$GITHUB_WORKSPACE/.ci-background"
+            exit 0
           fi
           pnpm exec vitest --run --config oracle-gaps/vitest.config.mjs gap-report-static -t "$(node scripts/pr-shards.mjs pattern oracle-gaps-static "$SHARD")"
         working-directory: packages/oracles
@@ -441,6 +448,13 @@ jobs:
           if (-not (Select-String -Path nm-out.txt, nm-err.txt -Pattern 'has no package.json' -Quiet)) { throw "the refusal does not name package.json" }
           node packages/oracles/scripts/windows-witness.mjs done nm-out.txt nm-err.txt $code
           if ($LASTEXITCODE -ne 0) { throw "the done line failed" }
+      # The background subcommands (start, watch, stop), which replaced a
+      # POSIX-only launcher: on Windows its shell's pid named the MSYS2
+      # shell and not the run, and its signals never reached the run.
+      - name: Gap CLI background subcommands
+        run: |
+          node packages/oracles/scripts/windows-witness.mjs background "$env:GITHUB_WORKSPACE\.ci-background"
+          if ($LASTEXITCODE -ne 0) { throw "the background witness failed" }
       # The per-shell replay lines: a failing property's PowerShell and cmd
       # lines each reproduce its failure in their own shell (RED: the POSIX
       # line does not, in PowerShell).

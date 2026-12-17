@@ -11075,6 +11075,10 @@ const CAPTURED_880625410 = {
 oracleProperty({
   owns: [
     'oracle-gaps/index.mjs',
+    // signalTree moved out of index.mjs into watch.mjs (the background
+    // subcommands); this oracle's checks run it on every stop, so it keeps
+    // the coverage the move would have dropped.
+    'oracle-gaps/watch.mjs#signalTree',
     'oracle-gaps/check.mjs',
     'oracle-gaps/daemon.mjs',
     'oracle-gaps/evidence.mjs',

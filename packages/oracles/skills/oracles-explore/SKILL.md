@@ -586,7 +586,7 @@ them and stop.
    [Problems you may hit](references/problems.md)).
 
    Writing the oracle can take a while, so keep the developer with you:
-   send a short update at each part, or every few minutes, on what you are
+   send a short update at each part on what you are
    building and what you are finding out about their code. For example:
    "The model has to track which retries are still waiting, because a
    cancel can arrive between two tries." Each update is a statement, with
@@ -596,9 +596,9 @@ them and stop.
    only with `oracle-gaps` (the command is in `oracles-setup` step 7), never
    with Vitest on its own. It prints each owner file's result first, with a
    failing law's replay, then each gap as it is judged: one command gives
-   you the test results and the gaps together. Start it in the background,
-   with a log at a path of its own, and read its new lines every few
-   seconds, as `oracles-setup` step 7
+   you the test results and the gaps together. Start it in the background
+   with `oracle-gaps start` and wait for actionable lines with `oracle-gaps
+watch` (never polling on a tight timer), as `oracles-setup` step 7
    says, so you act on the first results while it runs.
 
    A first red run is often the oracle's own setup: an import, a driver
@@ -712,8 +712,10 @@ and present. Present the same way whenever the developer wants to stop:
   walk-through (step 5), following one bug the oracle found
 - (first oracle) a suggestion for a second opinion: they can ask you to
   "run several subagents with oracles-review" on the new oracle. If they
-  do, start a few subagents, each told to load `oracles-review` and review
-  the oracle file on its own. Do not act on what they report directly:
+  do, start a few one-shot, independent subagents, each told to load
+  `oracles-review`, review the oracle file on its own, return its findings,
+  and exit (never keep review subagents alive for multi-turn back-and-forth
+  or peer-to-peer messaging). Do not act on what they report directly:
   load `oracles-evaluate-review`, and evaluate their findings with it
   first. Show the developer what it confirmed, and what it rejected and
   why.
