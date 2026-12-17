@@ -11,13 +11,14 @@ Command and output reference for the current JavaScript/TypeScript gap-check CLI
 pnpm exec oracle-gaps --package <package-dir> --source <src/file.ts> --seed <n>
 ```
 
+- With no `--source`, the run runs every oracle file and tests their coverage of every file an `owns` entry names. `--no-mutants` runs the oracles once and tests no coverage; an option that selects mutants then selects nothing.
 - Source paths and `--config` are relative to the selected package.
 - Include configuration discovery, environment prefix, daemon use and report location.
 - Document the main flags with defaults and links to less common controls.
 
 ## Read the baseline first
 
-- The result of each test file that ran, its failing law, counterexample and replay command. Only the oracle files that own the selected mutants run, and the ordinary test files only with `--ordinary`.
+- The result of each test file that ran, its failing law, counterexample and replay command. With `--source`, only the oracle files that own code of those files run, and with `--only`, only the owners of the selected mutants; the ordinary test files run only with `--ordinary`.
 - A failing law is left out of judging; passing tests in the same file still judge mutants. A broken owner file judges nothing.
 - Mutants reached only by failing laws or broken owner files are blocked, and the report is provisional.
 - Distinguish setup refusal, an oracle disagreement and a production defect.

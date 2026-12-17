@@ -108,9 +108,11 @@ import {
   countOnly,
   cutByTime,
   firstPassFiles,
+  firstPassOwners,
   judgingFiles,
   lawCut,
   mostCallsOf,
+  sourceOwnersOf,
   valueChangesOf,
   workBudget,
 } from './plan.mjs'
@@ -2335,12 +2337,15 @@ export default async (env) => {
     // analysis takes longer than its CLI's bound is working, so its CLI keeps
     // waiting (issue #173). The ownership answers for the selected sources and
     // those of the authored mutants.
+    // With no --source, the analysis judges every file an owns entry names.
     const {
+      sources,
       instrumented,
       childInstrumented: childCode,
       mutants,
       declarations,
       owned,
+      snapshot,
     } = await analysis.analyze(
       {
         pkg,
@@ -2812,7 +2817,7 @@ export default async (env) => {
     const relative = (file) => relativeWithin(pkg, file) ?? posix(file)
     const oracleFiles = new Set(declarations.keys())
     const runIdentity = identityOf(
-      options,
+      { ...options, sources },
       authored,
       [...fileSpecs.keys()],
       oracleFiles.size,
@@ -2940,7 +2945,7 @@ export default async (env) => {
     const ownershipOf = (mutant) => owned.at(mutant.source, mutant.position)
     const ownersOf = (mutant) => ownershipOf(mutant).owners
     // Keys are numbered over every mutant before the selection (report.mjs).
-    let queue = keyAndSelect(mutants, options)
+    let queue = keyAndSelect(mutants, { ...options, sources })
     // Each authored mutant the run selects (every one without --only), with
     // its patched copy, or none where its edit does not apply.
     let chosen = authored
@@ -2973,18 +2978,26 @@ export default async (env) => {
         if (changed.has(at)) return true
       return false
     }
+    // With --no-mutants the oracles run once and no mutant is judged: an
+    // option that selects mutants changes nothing, the baseline included
+    // (decision by Kyle Mathews, 2026-12-17).
+    if (options.noMutants) {
+      queue = []
+      chosen = []
+    }
+    const selecting = !options.noMutants
     // A selection says what it selected: `--gaps-of` the earlier check's
     // gaps, and any name that is no mutant of this run (a mistyped key, or a
     // gap whose code the fix removed), so a run that judges fewer than were
     // named says so.
-    if (options.gapsOf)
+    if (selecting && options.gapsOf)
       log(
         streamLine(
           `note`,
           `--gaps-of ${escapeControls(options.gapsOf.dir)}: that check reported ${options.gapsOf.count} gaps, and this run selects them by their keys`,
         ),
       )
-    if (options.only) {
+    if (selecting && options.only) {
       const known = new Set([
         ...mutants.flatMap((mutant) => [mutant.id, mutant.key]),
         ...authored.flatMap((mutant) => [
@@ -3006,17 +3019,24 @@ export default async (env) => {
           ),
         )
     }
-    // The first pass runs only the owners of the mutants the run selects,
-    // operator and authored, before `--diff-base` narrows them: that option
-    // judges fewer mutants on the same baseline (law 16).
-    const owners = new Set([
-      ...queue.flatMap((mutant) => [...ownersOf(mutant)]),
-      ...chosen.flatMap(({ mutant, patched }) =>
-        patched ? [...owned.at(mutant.source, patched.position).owners] : [],
-      ),
-    ])
+    // The first pass runs the owners of the code the run judges, and of the
+    // mutants it selects, operator and authored (plan.mjs `firstPassOwners`),
+    // before `--diff-base` narrows them: that option judges fewer mutants on
+    // the same baseline (law 16).
+    const owners = firstPassOwners({
+      oracleFiles,
+      sourced: options.sources !== undefined,
+      only: selecting && options.only !== undefined,
+      sourceOwners: sourceOwnersOf(snapshot, sources),
+      mutantOwners: new Set([
+        ...queue.flatMap((mutant) => [...ownersOf(mutant)]),
+        ...chosen.flatMap(({ mutant, patched }) =>
+          patched ? [...owned.at(mutant.source, patched.position).owners] : [],
+        ),
+      ]),
+    })
     let judgedOnly
-    if (options.diffBase) {
+    if (selecting && options.diffBase) {
       for (const mutant of queue)
         mutant.inDiff = inDiff(mutant.source, mutant.line, mutant.endLine)
       const all = queue.length + chosen.length
@@ -3043,6 +3063,12 @@ export default async (env) => {
       owners,
       ordinary: Boolean(options.ordinary),
     })
+    // The note of --no-mutants leads the summary too (`judgedOnly`), so a
+    // report with no gaps does not read as a full check.
+    if (options.noMutants) {
+      judgedOnly = `--no-mutants: the oracles run once, and no mutant tests their coverage`
+      log(streamLine(`note`, judgedOnly))
+    }
     const first = await runAcross(firstFiles, 1)
     endPhase(`unmutated pass 1`, { files: firstFiles.length })
     if (profileFile)
@@ -3205,11 +3231,14 @@ export default async (env) => {
         ),
       )
     }
-    const second = await runAcross(
-      files,
-      2,
-      [...checksOf.entries()].map(([file, checks]) => ({ file, checks })),
-    )
+    // With --no-mutants there is nothing to judge, so no second observation.
+    const second = options.noMutants
+      ? { ...first, seconds: 0 }
+      : await runAcross(
+          files,
+          2,
+          [...checksOf.entries()].map(([file, checks]) => ({ file, checks })),
+        )
     endPhase(`unmutated pass 2`, {
       files: files.length,
       selections: planned.size,
@@ -3255,7 +3284,7 @@ export default async (env) => {
     // law, and no later copy runs (plan.mjs `lawCut`).
     const failingLaws = new Set([...first.failing.values()].flat())
     log(
-      `oracle-gaps: progress unmutated: ${[...first.rows.values()].filter((r) => !r.background).length} tests in ${first.seconds.toFixed(1)}s and ${second.seconds.toFixed(1)}s; nondeterministic: ${nondeterministic.size}`,
+      `oracle-gaps: progress unmutated: ${[...first.rows.values()].filter((r) => !r.background).length} tests in ${first.seconds.toFixed(1)}s${options.noMutants ? `` : ` and ${second.seconds.toFixed(1)}s`}; nondeterministic: ${nondeterministic.size}`,
     )
 
     // 3–5. Mutants.
@@ -3692,7 +3721,12 @@ export default async (env) => {
       JSON.stringify(
         {
           run: runIdentity,
-          options: { ...options, only: options.only && [...options.only] },
+          // The judged sources, every owned file with no --source.
+          options: {
+            ...options,
+            sources,
+            only: options.only && [...options.only],
+          },
           // A report with a failing oracle file is provisional: its failing
           // laws judge nothing (Block per law). Each test file's baseline, as
           // the report leads with it.

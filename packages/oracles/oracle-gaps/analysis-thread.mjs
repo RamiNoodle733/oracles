@@ -51,19 +51,26 @@ if (workerData?.role === role) {
       parentPort.postMessage({ id, progress: true, at: told })
     }
     try {
-      const { instrumented, childInstrumented, mutants, declarations, owned } =
-        analyze(ts, pkg, sources, testFiles, progress, {
-          holdable: workerData.holdable === true,
-        })
+      const {
+        sources: judged,
+        instrumented,
+        childInstrumented,
+        mutants,
+        declarations,
+        owned,
+      } = analyze(ts, pkg, sources, testFiles, progress, {
+        holdable: workerData.holdable === true,
+      })
       parentPort.postMessage({
         id,
         result: {
+          sources: judged,
           instrumented,
           childInstrumented,
           mutants,
           declarations,
           owned: owned.snapshot(
-            [...new Set([...sources, ...asked])],
+            [...new Set([...judged, ...asked])],
             [...declarations.keys()],
           ),
         },
@@ -180,7 +187,12 @@ export function analysisThread({
         pending.set(id, { resolve, reject, beat })
         worker.postMessage({ id, pkg, sources, testFiles, asked })
       })
-      return { ...result, owned: ownershipView(result.owned) }
+      // The snapshot stays as data too: plan.mjs `sourceOwnersOf` reads it.
+      return {
+        ...result,
+        owned: ownershipView(result.owned),
+        snapshot: result.owned,
+      }
     },
     async close() {
       const closing = worker

@@ -10,6 +10,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
@@ -18,6 +19,7 @@ import { isWithin, posix, relativeWithin } from './paths.mjs'
 import { declarationsOf } from './declarations.mjs'
 import { Refusal } from './ending.mjs'
 import { ownership, splitEntry } from './owners.mjs'
+import { judgedSources } from './plan.mjs'
 import { instrument } from './schemata.mjs'
 
 // The TypeScript the analysis reads with (declarations.mjs).
@@ -252,8 +254,9 @@ function holdAnalysis(progress) {
 }
 
 /**
- * The instrumented sources, the mutants (each with its function), the
- * oracle files' declarations, and the ownership. `testFiles` are the
+ * The judged sources (`given`, the --source files, or with none every file
+ * an owns entry names), their instrumented code, the mutants (each with its
+ * function), the oracle files' declarations, and the ownership. `testFiles` are the
  * absolute paths of every test file the package's config includes. A
  * declaration that names nothing, a list that is not a literal, or an entry
  * that names a missing file or function throws, because it would hide gaps.
@@ -269,7 +272,7 @@ function holdAnalysis(progress) {
 export function analyze(
   ts,
   pkg,
-  sources,
+  given,
   testFiles,
   progress = () => {},
   { holdable = false } = {},
@@ -301,10 +304,26 @@ export function analyze(
           `Name a file inside the package in this owns entry.`,
         )
       }
-      if (!existsSync(join(pkg, named)))
+      // A path that cannot be inspected (a cyclic link throws ELOOP) is
+      // missing, as `existsSync` read it before the directory check.
+      const found = (() => {
+        try {
+          return statSync(join(pkg, named), { throwIfNoEntry: false })
+        } catch {
+          return undefined
+        }
+      })()
+      if (!found)
         throw new Refusal(
           `${relative(file)}: owns entry ${entry} names a missing file, ${source}`,
           `Correct the file in this owns entry, relative to the package.`,
+        )
+      // An entry names a file, or a function of one (decision by Kyle
+      // Mathews, 2026-12-15: a directory entry is refused).
+      if (!found.isFile())
+        throw new Refusal(
+          `${relative(file)}: owns entry ${entry} names a directory, ${source}`,
+          `Name a file in this owns entry, or a function of one, such as src/x.ts#run.`,
         )
       return fn === undefined ? named : `${named}#${fn}`
     })
@@ -317,6 +336,11 @@ export function analyze(
       `no oracle file: no test file calls oracleProperty, so no file owns any selected source`,
       `Declare owns: ['src/x.ts#fn'] in the oracleProperty call of the oracle that judges these sources.`,
     )
+  // With no --source, the run judges every file an owns entry names.
+  const sources = judgedSources(
+    given,
+    [...declarations.values()].flat().map((entry) => splitEntry(entry)[0]),
+  )
   const instrumented = new Map()
   const childInstrumented = new Map()
   const mutants = []
@@ -374,5 +398,12 @@ export function analyze(
   // owners are that unit's.
   for (const mutant of mutants)
     mutant.function = owned.at(mutant.source, mutant.position).name
-  return { instrumented, childInstrumented, mutants, declarations, owned }
+  return {
+    sources,
+    instrumented,
+    childInstrumented,
+    mutants,
+    declarations,
+    owned,
+  }
 }

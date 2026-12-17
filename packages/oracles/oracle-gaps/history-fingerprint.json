@@ -111,6 +111,8 @@
     ["auditReuse", "e18db063421a75f1"],
     ["hookAsserts", "5cb31355f0a84e37"],
     ["hookFails", "7ed020144f58ab93"],
+    ["missingAs", "0fedc63c395e794a"],
+    ["scopeRun", "e18db063421a75f1"],
     ["tests.pendingIo", "02f66613e9490d15"]
   ],
   "histories": [
@@ -225,6 +227,8 @@
     ["auditReuse", "e18db063421a75f1"],
     ["hookAsserts", "5cb31355f0a84e37"],
     ["hookFails", "7ed020144f58ab93"],
+    ["missingAs", "0fedc63c395e794a"],
+    ["scopeRun", "e18db063421a75f1"],
     ["tests.pendingIo", "02f66613e9490d15"]
   ]
 }

@@ -18,12 +18,56 @@ const CALL_FLOOR = 100_000
 const WORK_FLOOR = CALL_FLOOR
 
 /**
+ * The source files a run judges: the `--source` files, or, with none, every
+ * file an `owns` entry names (`entryFiles`), each once, sorted by name.
+ */
+export const judgedSources = (given, entryFiles) =>
+  given ?? [...new Set(entryFiles)].sort()
+
+/**
+ * The oracle files that own code in `sources`, from an ownership snapshot
+ * (owners.mjs `snapshot`): the owners of each of their units and of each
+ * whole file, listing and reaching owners alike.
+ */
+export function sourceOwnersOf(snapshot, sources) {
+  const judged = new Set(sources)
+  return new Set(
+    snapshot.sources
+      .filter(([source]) => judged.has(source))
+      .flatMap(([, units, whole]) => [
+        ...whole,
+        ...units.flatMap((unit) => unit.owners),
+      ]),
+  )
+}
+
+/**
+ * The owners the first pass runs (`firstPassFiles`). With `--only` (or
+ * `--gaps-of`), the owners of the selected mutants (`mutantOwners`, an
+ * authored mutant's too), the documented selection contract. Otherwise, with
+ * `--source`, the owners of those files' code (`sourceOwners`), though the
+ * code has no mutant, and of the selected mutants; with neither, every oracle
+ * file (`oracleFiles`). Decisions by Kyle Mathews, 2026-12-15.
+ */
+export function firstPassOwners({
+  oracleFiles,
+  sourced,
+  only,
+  sourceOwners,
+  mutantOwners,
+}) {
+  if (only) return new Set(mutantOwners)
+  if (sourced) return new Set([...sourceOwners, ...mutantOwners])
+  return new Set(oracleFiles)
+}
+
+/**
  * The test files of the first unmutated pass, sorted by name: the oracle
- * files among `owners`, the owners of the mutants the run selects, and the
- * ordinary test files only with `--ordinary`. An oracle file that owns none of
- * that code cannot judge it (decision by Kyle Mathews, 2026-12-15: "the whole
- * point of having owners is that we skip non-owning oracles"), and an ordinary
- * test never judges a mutant.
+ * files among `owners` (`firstPassOwners`), and the ordinary test files only
+ * with `--ordinary`. An oracle file that owns none of that code cannot judge
+ * it (decision by Kyle Mathews, 2026-12-15: "the whole point of having owners
+ * is that we skip non-owning oracles"), and an ordinary test never judges a
+ * mutant.
  */
 export function firstPassFiles({ testFiles, oracleFiles, owners, ordinary }) {
   return testFiles

@@ -605,9 +605,12 @@ describe(`gap report analysis thread`, { timeout: 30_000 }, () => {
 
   test(`an error keeps its name and the worker's stack across the thread`, async () => {
     const pkg = ownedPackage()
+    // Test files that are not a list: the analysis throws a TypeError when it
+    // reads them. (An absent list of sources is a legal request: the run then
+    // judges every file an owns entry names.)
     const broken = {
       ...request(pkg),
-      sources: undefined as unknown as Array<string>,
+      testFiles: undefined as unknown as Array<string>,
     }
     const own = (() => {
       try {
@@ -626,6 +629,22 @@ describe(`gap report analysis thread`, { timeout: 30_000 }, () => {
     expect([crossed.name, crossed.message]).toEqual([own?.name, own?.message])
     // The stack is the worker's: it names the analysis's frame.
     expect(crossed.stack).toMatch(/analysis\.mjs/)
+  })
+
+  test(`a request with no sources judges every file an owns entry names, across the thread`, async () => {
+    const pkg = ownedPackage()
+    const thread = analysisThread()
+    threads.push(thread)
+    const result = await thread.analyze(
+      { ...request(pkg), sources: undefined },
+      () => {},
+    )
+    expect(result.sources).toEqual([`src/x.ts`])
+    expect(result.mutants.length > 0).toBe(true)
+    // The ownership crosses as data too, for plan.mjs `sourceOwnersOf`.
+    expect(result.snapshot.sources.map(([source]: [string]) => source)).toEqual(
+      [`src/x.ts`],
+    )
   })
 
   test(`an error crosses the thread with its class, name and code`, async () => {

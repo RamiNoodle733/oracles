@@ -11,7 +11,14 @@ import { posix, realPathOf } from './paths.mjs'
 import { Refusal } from './ending.mjs'
 import { gapsOf } from './report.mjs'
 
-const flags = new Set([`daemon`, `stop-daemon`, `ordinary`, `help`, `no-store`])
+const flags = new Set([
+  `daemon`,
+  `stop-daemon`,
+  `ordinary`,
+  `help`,
+  `no-store`,
+  `no-mutants`,
+])
 // The backstop base of a copy, in ms: the production default, and the e2e
 // driver's base. Its derivation is at check.mjs `limitFor` (B2, M 2026-11-23).
 const BACKSTOP_BASE_MS = 60000
@@ -43,7 +50,7 @@ const valued = new Set([
   `audit-reuse`,
 ])
 // The usage text `--help` prints (index.mjs).
-export const usage = `Usage: oracle-gaps --package <dir> --source <src/x.ts,...>
+export const usage = `Usage: oracle-gaps --package <dir> [--source <src/x.ts,...>] [--no-mutants]
   [--env-prefix <name>] [--daemon] [--no-store] [--ordinary] [--seed <n>] [--mutants <dir>]
   [--out <dir>] [--only <id,id>] [--gaps-of <dir>] [--diff-base <rev>]
   [--test-timeout <ms>]
@@ -61,6 +68,13 @@ unmutated time and its call budget); --contexts the machine's parallelism
 minus 2, at most 16; --pool threads (forks when a package has a native
 addon); --sample, --only and --gaps-of off; --out a directory under the
 package's state.
+The check runs the oracles, then tests their coverage: it injects mutants
+into the code they own and reports each mutant no oracle catches, a gap.
+Without --source it runs every oracle file and injects mutants into every
+file an owns entry names; --source <files> runs only the oracle files that
+own those files and injects mutants only there. --no-mutants runs the oracles
+once and does not test their coverage, so --only, --gaps-of, --sample,
+--diff-base and --mutants select nothing. Ordinary test files run only with --ordinary.
 --only names mutants by a comma list of ids (x.ts:M3, authored:<id>) or by
 one key (the report's Key); a repeated --only adds its values. --gaps-of <dir> runs
 the gaps of the completed check whose output directory is <dir>, by their
@@ -155,6 +169,13 @@ function gapsIn(dir, named, pkg) {
       `--gaps-of ${named} holds no completed check's results`,
       `Pass --gaps-of the output directory of a check that completed, not one that was refused or stopped.`,
     )
+  // A check with --no-mutants judged no mutant, so its report has no gaps
+  // to run again (decision by Kyle Mathews, 2026-12-16: refuse it).
+  if (report.options?.noMutants === true)
+    throw new Refusal(
+      `--gaps-of ${named} is a check with --no-mutants, which judged no mutant`,
+      `Pass --gaps-of the output directory of a check that judged mutants, a run without --no-mutants.`,
+    )
   // The report names its package as its run resolved it. The two are compared
   // by their real paths, so two spellings of one directory (on win32, a short
   // 8.3 name and its long one) are one package; a path that no longer exists
@@ -211,11 +232,6 @@ function optionsOf(args, cwd) {
     throw new Refusal(
       `--package ${args.package} has no package.json`,
       `Pass --package the directory of a package, which has a package.json.`,
-    )
-  if (!args.source)
-    throw new Refusal(
-      `--source is required`,
-      `Pass --source with the files to mutate, relative to --package, such as --source src/x.ts.`,
     )
   // The prefix of the framework's environment variables (`${envPrefix}_SEED`
   // and the rest), as the project passes it to configureOracles. The CLI sets
@@ -298,8 +314,10 @@ function optionsOf(args, cwd) {
       ? undefined
       : commitOf(pkg, `diff-base`, args[`diff-base`])
   // Each source as the package names it (packagePath), a file of the
-  // package.
-  const sources = args.source.split(`,`).map((source) => {
+  // package. With no --source the run takes every file an owns entry names
+  // (plan.mjs `judgedSources`), with --gaps-of too: that option only selects
+  // the earlier check's gaps (decision by Kyle Mathews, 2026-12-17).
+  const sources = args.source?.split(`,`).map((source) => {
     const named = packagePath(pkg, source)
     if (!statSync(join(pkg, named), { throwIfNoEntry: false })?.isFile())
       throw new Refusal(
@@ -325,6 +343,8 @@ function optionsOf(args, cwd) {
     // Ordinary (non-oracle) test files run only when asked: they never close
     // a gap, and only report whether they would have caught a survivor.
     ordinary: args.ordinary === true,
+    // The oracles run once, and no mutant tests their coverage.
+    noMutants: args[`no-mutants`] === true,
     // Each warm context runs one mutant at a time with one worker. Measured on
     // offline-transactions' FIFO executor (163 mutants, 18 cores): 8 contexts
     // 124 s, 16 contexts 91 s, with identical classes.

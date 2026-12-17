@@ -119,6 +119,7 @@ import { fileURLToPath } from 'node:url'
 import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '../src/oracle-property.ts'
 import { analyze, isRunnerCopy } from './analysis.mjs'
+import { Refusal } from './ending.mjs'
 import { ownershipView } from './owners.mjs'
 import {
   ASSERTION_FORMS,
@@ -144,6 +145,7 @@ import {
   resolveHistory,
   removePath,
   outsideOf,
+  ownedFilesOf,
   sourceArgument,
   caseless,
   writeFixture,
@@ -169,6 +171,92 @@ const ts = createRequire(join(here, `../package.json`))(
 // refusal's message, or each mutant's site, probe mark, ownership, and key,
 // and the instrumented text of the Svelte module, if there is one. For a
 // stability history it rewrites the source and records the same again.
+// The same fixture's analysis with no --source and with --no-mutants
+// (decisions by Kyle Mathews, 2026-12-15): the options it parses, the files
+// it judges, and each mutant's file, key, and owners, or its refusal.
+// A fixture's oracle file as the package names it: its path under tests/.
+const packaged = (file) => {
+  const at = posix(file).lastIndexOf(`tests/`)
+  return at < 0 ? posix(file) : posix(file).slice(at)
+}
+
+// The files a --gaps-of run with no --source judges: as any run with no
+// --source, every file an owns entry names, so its options give none; the
+// earlier check's files do not set them (decision by Kyle Mathews,
+// 2026-12-17: --gaps-of only selects that check's gaps). The check judged
+// the main source, a file that is gone, and a file outside the package.
+function replaySourcesOf(dir) {
+  const earlier = join(dir, `earlier-check`)
+  const outside = `${dir}-outside.ts`
+  mkdirSync(earlier, { recursive: true })
+  writeFileSync(outside, `export const outside = 1\n`)
+  writeFileSync(
+    join(earlier, `results.json`),
+    JSON.stringify({
+      options: {
+        sources: [SOURCE, `src/gone.ts`, `../${basename(outside)}`],
+      },
+      results: [],
+    }),
+  )
+  try {
+    return (
+      parseArgs([`--package`, dir, `--gaps-of`, earlier], dir).sources ?? null
+    )
+  } catch (error) {
+    return String(error?.message ?? error)
+      .replaceAll(posix(dir), `<package>`)
+      .replaceAll(dir, `<package>`)
+  } finally {
+    rmSync(earlier, { recursive: true, force: true })
+    rmSync(outside, { force: true })
+  }
+}
+
+// --no-mutants with options that select mutants: it is a setting of its
+// own, and they change nothing (decision by Kyle Mathews, 2026-12-17), so
+// the arguments parse, with --no-mutants on. Their options, or the refusal.
+function selectedNoMutantsOf(dir) {
+  try {
+    const options = parseArgs(
+      [`--package`, dir, `--no-mutants`, `--only`, `x.ts:M1`, `--sample`, `1`],
+      dir,
+    )
+    return { noMutants: options.noMutants }
+  } catch (error) {
+    return {
+      refusal: String(error?.message ?? error)
+        .replaceAll(posix(dir), `<package>`)
+        .replaceAll(dir, `<package>`),
+    }
+  }
+}
+
+function unsourcedOf(dir, tests) {
+  try {
+    const options = parseArgs([`--package`, dir, `--no-mutants`], dir)
+    const { sources, mutants, owned } = analyze(ts, dir, options.sources, tests)
+    return {
+      given: options.sources ?? null,
+      noMutants: options.noMutants,
+      sources,
+      mutants: keyAndSelect(mutants, { sources }).map((m) => ({
+        source: m.source,
+        key: m.key,
+        // Each owner relative to the package, so two runs of one history
+        // record one trace.
+        owners: [...owned.at(m.source, m.position).owners].map(packaged).sort(),
+      })),
+    }
+  } catch (error) {
+    return {
+      refusal: String(error?.message ?? error)
+        .replaceAll(posix(dir), `<package>`)
+        .replaceAll(dir, `<package>`),
+    }
+  }
+}
+
 function analyzeFixture(dir, files, plan) {
   writeFixture(dir, files)
   const tests = readdirSync(join(dir, `tests`))
@@ -177,7 +265,8 @@ function analyzeFixture(dir, files, plan) {
   // `--help` names no package; the CLI itself must print the usage text.
   const help = helpOf(dir)
   try {
-    const { sources } = parseArgs(
+    // Without --no-mutants the option is off: it is read only when given.
+    const { sources, noMutants } = parseArgs(
       [`--package`, dir, `--source`, sourceArgument(plan, `${dir}.link`)],
       dir,
     )
@@ -210,6 +299,10 @@ function analyzeFixture(dir, files, plan) {
     const only = new Set(mutants.filter((_, i) => i % 2 === 0).map((m) => m.id))
     const keyed = (selected) => selected.map((m) => ({ id: m.id, key: m.key }))
     return {
+      unsourced: unsourcedOf(dir, tests),
+      replaySources: replaySourcesOf(dir),
+      selectedNoMutants: selectedNoMutantsOf(dir),
+      noMutants,
       outputs,
       help,
       selection: {
@@ -232,6 +325,9 @@ function analyzeFixture(dir, files, plan) {
   } catch (error) {
     return {
       help,
+      // A refusal (exit 2), or another error the analysis threw, which the
+      // CLI reports as an internal error (exit 3).
+      refused: error instanceof Refusal,
       // Keep an absolute spelling visibly absolute without keeping the
       // scratch package's random identity in the repeatability trace.
       refusal: String(error?.message ?? error)
@@ -327,8 +423,10 @@ function helpOf(dir) {
 // ## Argument refusals (law 12)
 //
 // The CLI's arguments are its documented interface (the usage text in
-// args.mjs): `--package <dir>` and `--source <src/x.ts,...>` are required,
-// each source is a file that exists inside the package, `--env-prefix`
+// args.mjs): `--package <dir>` is required, `--source <src/x.ts,...>` is
+// optional (decision by Kyle Mathews, 2026-12-15: with none, the run judges
+// every file an owns entry names), each source is a file that exists inside
+// the package, `--env-prefix`
 // names an environment variable prefix, `--seed` is an integer (the
 // framework's `${prefix}_SEED` rule), the counts and limits (`--contexts`,
 // `--sample`, `--test-timeout`, `--hang-limit`, `--first-limit`) are
@@ -360,7 +458,6 @@ const countOptions = [
 const argumentKinds = [
   `noPackage`,
   `missingPackage`,
-  `noSource`,
   `envPrefix`,
   `outsideSource`,
   `seed`,
@@ -377,6 +474,9 @@ const argumentKinds = [
   `mutantLacksField`,
   `repeatedMutantIds`,
   `unknownDiffBase`,
+  // --gaps-of names a check that ran with --no-mutants, which judged no
+  // mutant (decision by Kyle Mathews, 2026-12-16: refuse it, exit 2).
+  `gapsOfNoMutants`,
 ]
 const argumentStates = [
   ...argumentKinds.map((kind) => `refused arguments: ${kind}`),
@@ -470,6 +570,13 @@ function argumentFault(bad, dir, sources) {
       'one.json': JSON.stringify(authoredMutant(`m-twice`)),
       'two.json': JSON.stringify(authoredMutant(`m-twice`)),
     },
+    // A completed check with --no-mutants: its results hold no mutant.
+    gapsOfNoMutants: {
+      'results.json': JSON.stringify({
+        options: { noMutants: true },
+        results: [],
+      }),
+    },
   }[bad.kind]
   const fault = {
     noPackage: [[`--source`, sources], `--package`],
@@ -477,7 +584,6 @@ function argumentFault(bad, dir, sources) {
       [`--package`, join(dir, `missing`), `--source`, sources],
       `missing`,
     ],
-    noSource: [[`--package`, dir], `--source`],
     envPrefix: [[...valid, `--env-prefix`, `1-x`], `--env-prefix`],
     outsideSource: [
       [`--package`, dir, `--source`, `../outside.ts`],
@@ -526,6 +632,7 @@ function argumentFault(bad, dir, sources) {
       [...valid, `--diff-base`, bad.rev],
       `--diff-base ${JSON.stringify(bad.rev)}`,
     ],
+    gapsOfNoMutants: [[...valid, `--gaps-of`, mutantsDir], `--no-mutants`],
   }[bad.kind]
   return {
     argv: [
@@ -891,6 +998,12 @@ async function driver(plan, observe) {
     }
     if (before.refusal && faults.includes(plan.fault))
       states.add(`refused ${plan.fault}`)
+    if (
+      before.refusal &&
+      plan.fault === `missingSource` &&
+      plan.missingAs === `directory`
+    )
+      states.add(`refused directoryEntry`)
     if (before.refusal && plan.declaration === `neither`)
       states.add(`refused without an oracle file`)
     // A bad entry in a run that owns no selected source: two refusals apply,
@@ -1222,6 +1335,13 @@ function check(plan, observations, expected) {
         `the refusal does not name ${refused.cause}: ${got.refusal}`,
         `refusal`,
       )
+    // A crash that names the cause is not a refusal: the CLI exits 3.
+    if (!got.refused)
+      return violation(
+        `static`,
+        `the analysis threw an error, not a refusal: ${got.refusal}`,
+        `refusal`,
+      )
     return pass
   }
   if (got.refusal)
@@ -1364,6 +1484,71 @@ function check(plan, observations, expected) {
         { actual: after, expected: before },
       )
   }
+  // Last, so a fault that an earlier law owns is named by that law.
+  // With no --source the run judges every file an owns entry names, with the
+  // mutants, keys, and owners that a run naming them gives; --no-mutants is
+  // read as its own option.
+  const bare = got.unsourced
+  if (bare.refusal)
+    return violation(
+      `static`,
+      `with no --source the analysis refused: ${bare.refusal}`,
+      `optional source`,
+    )
+  if (bare.given !== null || bare.noMutants !== true || got.noMutants !== false)
+    return violation(
+      `static`,
+      `with no --source and --no-mutants the options were sources ${JSON.stringify(bare.given)}, noMutants ${bare.noMutants}; without --no-mutants, noMutants ${got.noMutants}`,
+      `optional source`,
+    )
+  const ownedFiles = ownedFilesOf(plan)
+  if (
+    !Array.isArray(bare.sources) ||
+    bare.sources.join(`\n`) !== ownedFiles.join(`\n`)
+  )
+    return violation(
+      `static`,
+      `with no --source the analysis judged ${JSON.stringify(bare.sources)}, owed every file an owns entry names`,
+      `optional source`,
+      { actual: bare.sources, expected: ownedFiles },
+    )
+  // A --gaps-of run with no --source gives no sources, as any run with no
+  // --source: it judges every file an owns entry names, not the files its
+  // check judged.
+  if (got.replaySources !== null)
+    return violation(
+      `static`,
+      `a --gaps-of run with no --source gives the sources ${JSON.stringify(got.replaySources)}, owed none, so it judges every file an owns entry names`,
+      `optional source`,
+    )
+  // --no-mutants with options that select mutants parses, with it on.
+  if (got.selectedNoMutants.refusal || got.selectedNoMutants.noMutants !== true)
+    return violation(
+      `static`,
+      `--no-mutants with --only and --sample ${got.selectedNoMutants.refusal ? `refused: ${got.selectedNoMutants.refusal}` : `parsed with noMutants ${got.selectedNoMutants.noMutants}`}, owed a run with --no-mutants on`,
+      `optional source`,
+    )
+  // Every mutant is in a judged file.
+  const stray = bare.mutants.find((m) => !ownedFiles.includes(m.source))
+  if (stray)
+    return violation(
+      `static`,
+      `with no --source the analysis judged a mutant of ${stray.source}, which no owns entry names`,
+      `optional source`,
+    )
+  const both = (m) =>
+    ownedFiles.includes(m.source) && plan.sources.includes(m.source)
+  const describe = (m) =>
+    `${m.source} ${m.key} ${m.owners.map(packaged).sort().join(` `)}`
+  const named = got.mutants.filter(both).map(describe).sort()
+  const unnamed = bare.mutants.filter(both).map(describe).sort()
+  if (named.join(`\n`) !== unnamed.join(`\n`))
+    return violation(
+      `static`,
+      `with no --source the owned files' mutants differ from a run that names them`,
+      `optional source`,
+      { actual: unnamed, expected: named },
+    )
   return pass
 }
 
@@ -1392,7 +1577,95 @@ const corruptArguments = (change) => (trace) => {
 // and the draws that #133's appended fields shift made that search longer
 // (review of #133, F6). The bound histories reach what each corruption needs:
 // a refusal, Svelte runes, owned mutants, a stability rerun, a derived class.
+// The static observation of a history that completed, changed.
+const corruptStatic = (change) => (trace) => {
+  const index = trace.findIndex((o) => o.checkpoint === `static`)
+  if (index < 0 || trace[index].value.refusal) return undefined
+  const value = change(structuredClone(trace[index].value))
+  return trace.map((o, i) => (i === index ? { ...o, value } : o))
+}
 const calibrations = [
+  {
+    // A crash whose message names the missing file, read as its refusal.
+    name: `a crash that names the cause passes as a refusal`,
+    history: { constructed: `a declaration fault: missingSource` },
+    law: `refusal`,
+    corrupt: (trace) => {
+      const index = trace.findIndex((o) => o.checkpoint === `static`)
+      if (index < 0 || !trace[index].value.refusal) return undefined
+      return trace.map((o, i) =>
+        i === index ? { ...o, value: { ...o.value, refused: false } } : o,
+      )
+    },
+  },
+  {
+    // With no --source, a run that judges no owned file.
+    name: `with no --source the analysis judges nothing`,
+    history: { constructed: `a whole-file owner` },
+    law: `optional source`,
+    corrupt: corruptStatic((value) => ({
+      ...value,
+      unsourced: { ...value.unsourced, sources: [], mutants: [] },
+    })),
+  },
+  {
+    // With no --source, an analysis that gives no list of judged files.
+    name: `with no --source the analysis gives no judged files`,
+    history: { constructed: `a whole-file owner` },
+    law: `optional source`,
+    corrupt: corruptStatic((value) => ({
+      ...value,
+      unsourced: { ...value.unsourced, sources: undefined },
+    })),
+  },
+  {
+    // With no --source, a mutant of a file that no owns entry names.
+    name: `with no --source the analysis judges an unowned file`,
+    history: { constructed: `a whole-file owner` },
+    law: `optional source`,
+    corrupt: corruptStatic((value) => ({
+      ...value,
+      unsourced: {
+        ...value.unsourced,
+        mutants: [
+          ...value.unsourced.mutants,
+          { source: `src/unowned.ts`, key: `src/unowned.ts#f:x`, owners: [] },
+        ],
+      },
+    })),
+  },
+  {
+    // A --gaps-of run with no --source that takes the earlier check's files.
+    name: `a --gaps-of run with no --source judges its check's files`,
+    history: { constructed: `a whole-file owner` },
+    law: `optional source`,
+    corrupt: corruptStatic((value) => ({
+      ...value,
+      replaySources: [SOURCE],
+    })),
+  },
+  {
+    // --no-mutants with an option that selects mutants refuses the run.
+    name: `--no-mutants with --only refuses`,
+    history: { constructed: `a whole-file owner` },
+    law: `optional source`,
+    corrupt: corruptStatic((value) => ({
+      ...value,
+      selectedNoMutants: {
+        refusal: `--no-mutants judges no mutant, so it takes no --only`,
+      },
+    })),
+  },
+  {
+    // --no-mutants read as no option.
+    name: `--no-mutants is not read`,
+    history: { constructed: `a whole-file owner` },
+    law: `optional source`,
+    corrupt: corruptStatic((value) => ({
+      ...value,
+      unsourced: { ...value.unsourced, noMutants: false },
+    })),
+  },
   {
     name: `a refusal prints a stack trace, as a crash does`,
     history: { constructed: `bad arguments: noPackage` },
@@ -1559,7 +1832,13 @@ function assertionStates(text) {
   return states
 }
 
-const faults = [`badEntry`, `missingSource`, `nonLiteral`, `outsideSource`]
+const faults = [
+  `badEntry`,
+  `missingSource`,
+  `directoryEntry`,
+  `nonLiteral`,
+  `outsideSource`,
+]
 // Each constructed history builds from a generated history whose `owns` is
 // on a wrapper's call and whose first function is owned, the form the other
 // histories use, unless it names its own: a refusing declaration or an
@@ -1637,8 +1916,8 @@ oracleProperty({
   ],
   id: `oracle-gaps.report-static`,
   law: {
-    statement: `The gap report's static half keeps every Svelte rune where Svelte allows it, gives each run's default output a directory of its own under its package's state, so runs of one package and of two packages never collide, enumerates the promised operator mutants, marks exactly the probe-only code, refuses broken owns declarations, reads no owns from an assertion's arguments (an expect chain, Vitest's assert or chai, or expectTypeOf), gives each function the reachable owners whose call trees contain it and the listing owners whose entries name it or its whole file, anchors each mutant's key, keeps keys, probe marks, and ownership stable under unrelated edits, and keeps each derived class's \`super(...)\` call unconditional. In a derived constructor, no mutant site lies before the first statement that calls super or inside that statement (an arrow inherits super, so an arrow's call counts), and statements after it keep their sites. So no mutant, when active, prevents or delays the super call. With no mutant active the instrumented class behaves as its source does, and under every mutant the constructor completes with its base class's tag unless an early return ends it first. Bad arguments (a missing --package or --source, a --package that does not exist, a source outside the package, a bad --env-prefix, --seed, count, or limit, an unknown --pool, a --mutants directory that does not exist, an option with no value, an unknown option, one long past a pipe's buffer included, a --source that is missing or is a directory, a --config that is missing or is a directory, a --mutants file that is not JSON, lacks a field, or repeats an id, and a --diff-base that names no commit of the git repository that holds the package) refuse the real CLI, cold or with --daemon, with exit 2 and a refused: block that names the cause, then one fix: directive that offers no way around the fix, and no stack trace, and a last line oracle-gaps: done refused, which names the refusal's summary.md with --out; with --out, the refusal replaces an earlier run's results.json there and removes its error.log.`,
-    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a function or whole-file entry creates the listing obligation, while its static call tree earns credit only; a whole-file entry lists every function. The maintainer's earlier gap-check decisions in design runs v11, v14, and v19 (2026-11-04 and 2026-11-05), as for oracle-gaps.report; the frozen design's plan for an oracle over the checker's pure core (v19 P10, F4); the maintainer's few-seconds budget for an incremental test run (2026-11-05); for rune placement, Svelte 5's placement rule for runes (state_invalid_placement, effect_invalid_placement) and the maintainer's report of svelte-db's useLiveQuery.svelte.ts failing to compile under instrumentation (2026-11-08); for derived classes, the gap report's contract that instrumentation with no mutant active does not change behavior and that a mutant is a legal program variant (the operator contract in schemata.mjs), ECMAScript's rule that a derived constructor calls \`super\` before it reads \`this\` and before it returns, the maintainer's report of TanStack DB's subscription.ts failing with no mutant active (G11, 2026-11-09), and the maintainer's decision of 2026-11-09 on the derived constructor's site region (every shape of super, including an early return before it, is covered by the one rule); for the report-shaped ending, the maintainer's decision of 2026-11-10 ("we should never just crash -- the cli should also return something sensible") and the usage text in args.mjs, the CLI's documented interface; for the done line, the maintainer's request for a greppable stream (2026-11-12, relayed by the coordinator).`,
+    statement: `The gap report's static half keeps every Svelte rune where Svelte allows it, gives each run's default output a directory of its own under its package's state, so runs of one package and of two packages never collide, enumerates the promised operator mutants, marks exactly the probe-only code, refuses broken owns declarations (an entry that names a directory too), reads no owns from an assertion's arguments (an expect chain, Vitest's assert or chai, or expectTypeOf), gives each function the reachable owners whose call trees contain it and the listing owners whose entries name it or its whole file, anchors each mutant's key, keeps keys, probe marks, and ownership stable under unrelated edits, and keeps each derived class's \`super(...)\` call unconditional. With no --source it judges every file an owns entry names (with --gaps-of too, whatever files that check judged), with the mutants, keys, and owners that a run naming those files gives, and it reads --no-mutants as an option of its own, which options that select mutants do not refuse. In a derived constructor, no mutant site lies before the first statement that calls super or inside that statement (an arrow inherits super, so an arrow's call counts), and statements after it keep their sites. So no mutant, when active, prevents or delays the super call. With no mutant active the instrumented class behaves as its source does, and under every mutant the constructor completes with its base class's tag unless an early return ends it first. Bad arguments (a --gaps-of check that ran with --no-mutants, a missing --package, a --package that does not exist, a source outside the package, a bad --env-prefix, --seed, count, or limit, an unknown --pool, a --mutants directory that does not exist, an option with no value, an unknown option, one long past a pipe's buffer included, a --source that is missing or is a directory, a --config that is missing or is a directory, a --mutants file that is not JSON, lacks a field, or repeats an id, and a --diff-base that names no commit of the git repository that holds the package) refuse the real CLI, cold or with --daemon, with exit 2 and a refused: block that names the cause, then one fix: directive that offers no way around the fix, and no stack trace, and a last line oracle-gaps: done refused, which names the refusal's summary.md with --out; with --out, the refusal replaces an earlier run's results.json there and removes its error.log.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a function or whole-file entry creates the listing obligation, while its static call tree earns credit only; a whole-file entry lists every function. The maintainer's earlier gap-check decisions in design runs v11, v14, and v19 (2026-11-04 and 2026-11-05), as for oracle-gaps.report; the frozen design's plan for an oracle over the checker's pure core (v19 P10, F4); the maintainer's few-seconds budget for an incremental test run (2026-11-05); for rune placement, Svelte 5's placement rule for runes (state_invalid_placement, effect_invalid_placement) and the maintainer's report of svelte-db's useLiveQuery.svelte.ts failing to compile under instrumentation (2026-11-08); for derived classes, the gap report's contract that instrumentation with no mutant active does not change behavior and that a mutant is a legal program variant (the operator contract in schemata.mjs), ECMAScript's rule that a derived constructor calls \`super\` before it reads \`this\` and before it returns, the maintainer's report of TanStack DB's subscription.ts failing with no mutant active (G11, 2026-11-09), and the maintainer's decision of 2026-11-09 on the derived constructor's site region (every shape of super, including an early return before it, is covered by the one rule); for the report-shaped ending, the maintainer's decision of 2026-11-10 ("we should never just crash -- the cli should also return something sensible") and the usage text in args.mjs, the CLI's documented interface; for the done line, the maintainer's request for a greppable stream (2026-11-12, relayed by the coordinator); for the scope options, decisions by Kyle Mathews, 2026-12-17: --no-mutants is a setting of its own, which options that select mutants do not change, and --gaps-of only selects its check's gaps, so with no --source it judges every file an owns entry names.`,
     limits: `The grammar and model of oracle-gaps.report, with its limits. Outcomes that need test runs, and the failing-owner refusal, belong to oracle-gaps.report. Same-named functions, accessors, and field arrows are judged for ownership only; runes only as $state, $state.raw, $derived, $derived.by, $effect, and $effect.pre in a .svelte.ts module, judged by a restatement of Svelte's placement rule rather than the compiler. A derived class is judged in this oracle's in-process run and in the end-to-end oracle's static half: the end-to-end oracle instruments its file and judges its sites as uncovered, but no test imports or constructs the class, so no test runs it. The in-process run transpiles the file to CommonJS at ES2022; other downlevel targets and Vitest's own transform are not exercised. The mutant switch (switchFor) is a hand copy of the switch's contract in schemata.mjs, not the capture setup's runtime: the capture setup imports Vitest and installs timers and globals when it loads, so it cannot run in-process. The derived grammar has one derived class per history, with parameter properties, a field, statements before and after super, an early return before it, and the four forms of the super call (a statement, an arrow argument, and the right operand of \`&&\` or \`||\`). It has no super call in a method, a nested class, or a \`super.method()\` call, and no default parameter. Module-level data is four \`const\` declarations of the main source (an object literal, an array that holds \`devBuild\` as a value, a boolean, and an object of two methods), and a top-level loop of the \`..gen/\` file whose variable is no unit, each read in place by generated or witness functions or named by an owns entry; data imported from another file, \`let\` data, enums, and default exports are not generated. A destructured declaration (\`const { a } = obj\`) stays \`<module>\`, and a function made by a call (\`const h = memo(() => …)\`) now belongs to the unit \`h\`; neither is generated. Unnamed exports are seven files of a helper and one exported function each (an ES default function, a default arrow bare and in parentheses, CommonJS \`module.exports\` alone and chained through \`exports\`, \`exports.default\`, and \`exports.run\`), each calling its helper, owned through an owns entry that names them or through an importer that imports and calls each but \`exports.default\` (a default import of a CommonJS module resolves to the module, not its \`default\`, so a reference to \`exports.default\` through an import is not judged). TypeScript's \`export = <function>\` is named \`default\` by the same rule but is not generated, nor is \`export default class {}\` or \`module.exports = { ... }\` (whose methods are named by their properties). A mutant of these forms was keyed \`<module>\` before and is keyed \`default\` (or its export's name) now: a one-time change of saved keys. A method that module data holds references nothing, so whether a method's references stay out of the declaration's tree is not judged. The ending law is judged here only for argument refusals, one fault per history; refusals from the analysis and the runner, and the daemon's own path, are the end-to-end oracle's. No legal history reaches an internal error, so its shape (exit 3, the stack in error.log) is not judged; a calibration shows that the check rejects a stack trace on stderr. \`--help\` prints its usage text with no prefix and no done line, which the register's M entry "\`--help\` is exempt" (2026-11-16) adds to P10's exemptions, and this oracle owes exactly that text; \`--stop-daemon\`, read the same way as a command outside the run protocol (C, pending ratification), prints nothing and exits 0, which no oracle judges here (the end-to-end oracle runs it and does not observe its streams).`,
   },
   histories: {
@@ -1896,7 +2175,16 @@ oracleProperty({
       ...faults.map((fault) => ({
         name: `a declaration fault: ${fault}`,
         enters: [`refused ${fault}`],
-        build: (generated) => ({ ...generated, fault, steps: null }),
+        // A directory entry is the missing entry's other form (`missingAs`).
+        build: (generated) =>
+          fault === `directoryEntry`
+            ? {
+                ...generated,
+                fault: `missingSource`,
+                missingAs: `directory`,
+                steps: null,
+              }
+            : { ...generated, fault, steps: null },
       })),
       {
         name: `owns read from oracleProperty`,
@@ -2217,8 +2505,15 @@ async function anchorDriver(plan, observe) {
       test,
       `declare const w: (o: unknown) => void\nw({ owns: ['src/x.ts'] })\n`,
     )
-    const { mutants } = analyze(ts, scratch, [`src/x.ts`], [test])
-    keyAndSelect(mutants, { sources: [`src/x.ts`] })
+    // An error the analysis throws is an observation, which no law owes.
+    let mutants
+    try {
+      mutants = analyze(ts, scratch, [`src/x.ts`], [test]).mutants
+      keyAndSelect(mutants, { sources: [`src/x.ts`] })
+    } catch (error) {
+      observe(`error`, String(error?.message ?? error))
+      return
+    }
     observe(
       `anchors`,
       mutants.map((m) => ({
@@ -2235,6 +2530,9 @@ async function anchorDriver(plan, observe) {
 }
 
 function anchorCheck(plan, observations, expected) {
+  const thrown = observations.find((o) => o.checkpoint === `error`)?.value
+  if (thrown !== undefined)
+    return violation(`error`, `the analysis threw: ${thrown}`, `anchor scope`)
   const got = observations.find((o) => o.checkpoint === `anchors`)?.value
   if (!got)
     return violation(`anchors`, `no analysis was observed`, `completion`)
@@ -2280,6 +2578,17 @@ const corruptAnchors = (change) => (trace, plan) => {
   return trace.map((o, i) => (i === index ? { ...o, value } : o))
 }
 const anchorCalibrations = [
+  {
+    // The analysis threw, and the driver recorded the error in place of
+    // its mutants.
+    name: `an analysis that throws is read as no mutants`,
+    law: `anchor scope`,
+    history: { constructed: `anchor parameter` },
+    corrupt: (trace) => [
+      ...trace.filter((o) => o.checkpoint !== `anchors`),
+      { checkpoint: `error`, value: `mutants is not iterable` },
+    ],
+  },
   {
     name: `a declaration's mutant anchors to the whole file, as the old walk did`,
     law: `anchor scope`,

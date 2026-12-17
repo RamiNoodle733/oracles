@@ -40,9 +40,19 @@ For npm releases, see [the release instructions](RELEASING.md).
 - `packages/oracles` (`@tanstack/oracles`): the oracle framework, its skills
   and docs, and the `oracle-gaps` CLI. The CLI lists the production behavior that a
   project's owning oracles leave unexercised or unjudged. A project runs it as
-  `oracle-gaps --package <dir> --source <src/x.ts,...>`, with
-  `--env-prefix` set to the prefix that the project passes to
-  `configureOracles`. `--config <file>`, relative to `--package`, selects the
+  `oracle-gaps --package <dir>`, with `--env-prefix` set to the prefix that
+  the project passes to `configureOracles`. It runs the oracles, then tests
+  their coverage: it injects mutants, small changes to the code they own,
+  and reports each mutant no oracle catches, a gap. With no `--source`, it
+  runs every oracle file and tests their coverage of every file an `owns`
+  entry names: that is the full check. Code that only a call tree reaches,
+  in a file no `owns` entry names, gets no mutants then; name that file
+  with `--source`. `--source <src/x.ts,...>`
+  runs only the oracle files that own those files, and injects mutants only
+  there. `--no-mutants` runs the oracles once and does not test their
+  coverage, so an option that selects mutants (`--only`, `--gaps-of`,
+  `--sample`, `--diff-base` or `--mutants`) selects nothing; `--gaps-of`
+  refuses the report of a check that ran with it. `--config <file>`, relative to `--package`, selects the
   Vitest config; without it, the run loads the config that Vitest discovers,
   in the package's directory or else the nearest parent directory that has
   one, and the baseline output names the config it loaded. Each run writes its report to
@@ -100,16 +110,16 @@ For npm releases, see [the release instructions](RELEASING.md).
   kills, is a `blocked` gap whose directive names what it waits for. A
   `blocked` line names each failing law by its file and test names (or a
   broken file by its path), `results.json` lists each failing file's
-  `laws`, and the report says it is provisional. The baseline runs only
-  the oracle files that own the selected mutants, and the ordinary test
-  files only with `--ordinary`. An oracle file that owns none of that code
-  does not run, and its result is not in the report: to get the result of
-  every oracle file, give `--source` every file that the oracles own. With
-  `--only <id,...>`, the selected mutants, and so their owners, are fewer.
+  `laws`, and the report says it is provisional. With `--source`, the
+  baseline runs only the oracle files that own code of those files, and
+  with `--only <id,...>`, only the owners of the selected mutants. An
+  oracle file that owns none of that code does not run, and its result is
+  not in the report; a run with no `--source` and no `--only` runs every
+  oracle file. The ordinary test files run only with `--ordinary`.
   `--only` takes a comma list of ids or one mutant's key, and each
   `--only` adds its values; `--gaps-of <dir>` selects the gaps of the check whose output
   directory is `<dir>`, by their keys, so a rerun after closing gaps judges
-  only those. A `crashed` gap is not a kill: production threw where no law
+  only those; it selects gaps and does not set the files the run judges. A `crashed` gap is not a kill: production threw where no law
   judged it, and the error is on the gap's Detail line in `summary.md` and
   in its `detail` in `results.json`. Record the error in the driver, and
   state the law that decides that input's outcome.

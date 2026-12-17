@@ -544,6 +544,13 @@ pnpm exec oracle-gaps --package <package dir> --source <src/file.ts> \
 Add `--config <file>` (relative to the package) when the oracle Vitest config
 is not Vite's default name. The baseline prints which config it used.
 
+- With no `--source`, the run runs every oracle file and tests their
+  coverage of every file an `owns` entry names: that is the full check.
+  Code that only a call tree reaches, in a file no `owns` entry names, gets
+  no mutants then; name that file with `--source`. With `--source`, only the oracle files that own those files run,
+  and only those files get mutants. Pass `--no-mutants` to run the oracles
+  once without testing their coverage; an option that selects mutants then
+  selects nothing.
 - `--source` selects files. `owns` can list a single function in a file. Its
   call tree still earns kills, but survivors outside listed functions appear
   as uncovered warnings rather than gaps.

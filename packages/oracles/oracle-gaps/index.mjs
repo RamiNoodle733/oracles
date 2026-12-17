@@ -5,7 +5,8 @@
 // The report does not locate bugs or judge laws. It lists gaps: evidence that
 // the owning oracles cannot see some difference in production. The author
 // states the law each gap reveals and re-plans the oracle (report.mjs). For
-// the source files given, it:
+// the source files given (with no --source, every file an owns entry names;
+// plan.mjs `judgedSources`), it:
 //
 // 1. Compiles every operator mutant into one instrumented copy of each file
 //    (schemata.mjs) and serves that copy to Vitest through a plugin. Nothing
@@ -17,9 +18,11 @@
 //    tree only supplies more mutants the property may kill (owners.mjs). A declaration that
 //    names nothing or is not a literal list refuses the run, because it would
 //    hide gaps.
-// 3. Runs the oracle files that own the selected mutants with no mutant
-//    active, twice (plan.mjs `firstPassFiles`); ordinary test files run
-//    only with --ordinary. Each test reports the
+// 3. Runs the oracle files that own the judged code with no mutant active,
+//    twice, or once with --no-mutants, which judges no mutant: every oracle
+//    file with no --source, and with --only (not with --no-mutants) the
+//    owners of the selected mutants (plan.mjs `firstPassOwners`, `firstPassFiles`); ordinary test
+//    files run only with --ordinary. Each test reports the
 //    mutation sites it reached, the outcomes each `if` took, the values it
 //    asserted on and observed, its registered route, and its law verdicts
 //    (capture-setup.mjs). A test whose values differ between the runs is
@@ -80,7 +83,10 @@
 // configuration must read that prefix.
 //
 // Usage:
-//   oracle-gaps --package <dir> --source <src/x.ts,...>   (relative to <dir>)
+//   oracle-gaps --package <dir>
+//     [--source <src/x.ts,...>] (relative to <dir>; default every file an
+//                              owns entry names)
+//     [--no-mutants]          (run the oracles once; test no coverage)
 //     [--env-prefix <name>]   (the framework's variable prefix; default ORACLE)
 //     [--daemon]              (check through the package's daemon)
 //     [--ordinary]            (also run ordinary test files, for information)
