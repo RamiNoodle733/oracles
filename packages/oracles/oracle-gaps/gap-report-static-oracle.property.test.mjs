@@ -114,7 +114,7 @@ import {
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
-import { basename, dirname, join, sep } from 'node:path'
+import { basename, dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '../src/oracle-property.ts'
@@ -184,6 +184,10 @@ function analyzeFixture(dir, files, plan) {
     const outputs = defaultOutputsOf(dir, sources)
     const { mutants, owned, instrumented } = analyze(ts, dir, sources, tests)
     const crossed = ownershipView(owned.snapshot(sources, tests))
+    // Owners are test files, recorded relative to the package: the scratch
+    // package's absolute path differs between two runs of one history.
+    const ownerFiles = (files) =>
+      [...files].map((file) => posix(relative(dir, file))).sort()
     // A run's keys come from the whole mutant list, whatever its selection
     // (--only, --sample). The full run's keys are the reference, read before
     // any selection runs; a selected run must key each mutant it selects the
@@ -197,10 +201,10 @@ function analyzeFixture(dir, files, plan) {
       probe: m.probeGuard === true,
       owned: owned.at(m.source, m.position).owners.size > 0,
       listed: owned.at(m.source, m.position).listed.size > 0,
-      owners: [...owned.at(m.source, m.position).owners].sort(),
-      listings: [...owned.at(m.source, m.position).listed].sort(),
-      crossedOwners: [...crossed.at(m.source, m.position).owners].sort(),
-      crossedListings: [...crossed.at(m.source, m.position).listed].sort(),
+      owners: ownerFiles(owned.at(m.source, m.position).owners),
+      listings: ownerFiles(owned.at(m.source, m.position).listed),
+      crossedOwners: ownerFiles(crossed.at(m.source, m.position).owners),
+      crossedListings: ownerFiles(crossed.at(m.source, m.position).listed),
       key: m.key,
     }))
     const only = new Set(mutants.filter((_, i) => i % 2 === 0).map((m) => m.id))

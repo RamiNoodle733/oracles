@@ -108,6 +108,9 @@ const testName = (key) =>
   key ? escapeControls(key.split(` > `).slice(1).join(` > `)) : `(background)`
 const first = (names) =>
   names?.[0] === undefined ? `(none)` : escapeControls(names[0])
+// A failing law or file a message names, by its key, on one line.
+const lawNames = (keys) =>
+  keys.map((key) => `\`${escapeControls(key)}\``).join(`, `)
 // The error a crash threw, as one short line that fits a code span.
 const errorText = (text = `(no message)`) =>
   text.replace(/`/g, `'`).split(`\n`)[0].slice(0, 120)
@@ -158,7 +161,7 @@ const directive = {
   // Its owners' failing laws, by file and test names, and the owner files
   // that failed outside their tests: no passing owner test judges it.
   blocked: (g) =>
-    `Make ${g.blockedBy.map((law) => `\`${escapeControls(law)}\``).join(`, `)} pass with no mutant active, then check again: this mutant waits for ${g.blockedBy.length === 1 ? `it` : `them`}.`,
+    `Make ${lawNames(g.blockedBy)} pass with no mutant active, then check again: this mutant waits for ${g.blockedBy.length === 1 ? `it` : `them`}.`,
 }
 
 // What a legend line says a class is, before its directive, where the
@@ -415,10 +418,12 @@ export function renderReport({
           `- Uncovered: ${codeSpan(r.key)}`,
           ...(r.failedBy?.length
             ? [
-                `  - Reached by failing laws (not kills): ${r.failedBy.join(`, `)}`,
+                `  - Reached by failing laws (not kills): ${lawNames(r.failedBy)}`,
               ]
             : []),
-          ...(r.detectedOutcome && r.detectedOutcome !== `uncovered`
+          // A judged outcome, never `uncovered`: a mutant that no owner
+          // reached has none.
+          ...(r.detectedOutcome
             ? [`  - Reached outcome (not a kill): ${r.detectedOutcome}`]
             : []),
         )

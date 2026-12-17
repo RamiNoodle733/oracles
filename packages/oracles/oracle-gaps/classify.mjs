@@ -486,6 +486,19 @@ function reachingIn(rows, targets) {
   )
 }
 
+// A judged mutant that no property lists: a kill stands, and anything else
+// is `uncovered`, keeping what its reaching owners detected as
+// `detectedOutcome`, which is never a kill.
+export function applyObligation(result, listed) {
+  return result.outcome === `killed` || listed.size > 0
+    ? result
+    : {
+        ...result,
+        detectedOutcome: result.class ?? result.outcome,
+        outcome: `uncovered`,
+      }
+}
+
 /**
  * An operator mutant's outcome from the units of its owner files. A mutant
  * with no owner is `uncovered`, and one that no owner test reached is
@@ -504,20 +517,11 @@ function reachingIn(rows, targets) {
  * (infected, and no recorded observation changed; `infectedBy` names the
  * test that infected it).
  */
-export function applyObligation(result, listed) {
-  return result.outcome === `killed` || listed.size > 0
-    ? result
-    : {
-        ...result,
-        detectedOutcome: result.class ?? result.outcome,
-        outcome: `uncovered`,
-      }
-}
-
 export function judgeMutant(
   mutant,
   { owners, listed, targets, units, baseline },
 ) {
+  if (owners.size === 0) return { outcome: `uncovered` }
   if (targets.oracleKeys.length === 0)
     return applyObligation({ outcome: `unreached` }, listed)
   const rows = new Map(units.flatMap((u) => u.rows ?? []))
@@ -686,10 +690,17 @@ export const blockedOr = (judged, blockers) =>
           blockedBy: [...blockers].sort((a, b) => byPath(fileOf(a), fileOf(b))),
         }
 
-/** Whether the ordinary tests run, for information: only for an owned non-kill. */
-export const needsOrdinary = (result, targets, owners) =>
-  owners.size > 0 &&
-  [`survived`, `unreached`, `uncovered`].includes(result.outcome) &&
+/**
+ * Whether the ordinary tests run, for information: for a survivor (only a
+ * survivor has a class) or an unreached mutant, listed or uncovered. An
+ * uncovered result keeps its class, and its judged outcome in
+ * `detectedOutcome`; a mutant with no reachable owner has neither.
+ */
+export const needsOrdinary = (result, targets) =>
+  (result.class !== undefined ||
+    (result.outcome === `uncovered`
+      ? result.detectedOutcome
+      : result.outcome) === `unreached`) &&
   targets.testKeys.length > 0
 
 /**
