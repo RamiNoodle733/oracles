@@ -1,5 +1,40 @@
 # @tanstack/oracles
 
+## 0.0.8
+
+### Patch Changes
+
+- Add cross-OS background subcommands to `oracle-gaps`: `start` runs a gap check detached, with its stream in a log of its own, and prints `oracle-gaps: started pid=<n> log=<path>` once the run starts; `watch` blocks until a line to act on arrives at or after the log's cursor (a failing oracle of the baseline, the baseline's decisive failing line, `blocked`, a `gap`, or `done`) and never for `progress` or `busy` heartbeats, reporting `exited without done` when the run dies first; `stop` ends the run and its whole process tree and waits for it to end, on every platform. A stop ends a waiting watch at once (exit 130 or 143), values keep their `=` and refuse when empty or option-like, numbers beyond what Node can count are refused, and a run through the daemon writes its lines when the daemon replies. The subcommands replace the POSIX-only shell launcher and Node watcher one-liner in the skills: under Windows Git Bash the shell's `$!` named the MSYS2 shell and not the run, and its signals never reached the run. `oracles-setup` (step 7, `AGENTS.md` template 7) and `oracles-explore` now teach the subcommands; a CI witness exercises them on Windows and POSIX. The decisions are owned by `oracle-gaps/gap-report-watch-oracle.property.test.mjs`. ([#473](https://github.com/TanStack/oracles/pull/473))
+
+- gap CLI: a check judges mutants much faster. A mutant's copies run only the owner tests that reached its code, in chunks. Named histories run first, then generated units, then determinism units, each group fastest first. Calibrations never run. A kill stands when its chunk's tests pass with no mutant active. Each mutant has 10 s of copy run time. A mutant that spends it without a kill is a `timeout` gap (cause `out of time`). In summary.md, an out-of-time gap gives the `oracle-replay` command that runs its next test with no mutant, so you can time that test. In a mutant's copy, an oracle property stops at its first failure and does not shrink it. The evidence store now keeps runs whose tests start child processes, resolve imports, or read through links that the test made. So a repeated check reuses them. On the gap CLI's own static analysis (648 mutants), the mutant phase took 36 min, against hours before. ([#484](https://github.com/TanStack/oracles/pull/484))
+
+- gap CLI: `--source` is optional. With no `--source`, a check runs every oracle file and tests their coverage of every file an `owns` entry names: the full check. With `--source`, it runs the oracle files that own code of those files, also when that code has no mutant, and `--only` runs only the owners of the selected mutants. The new `--no-mutants` flag runs the oracles once and does not test their coverage, and the report says so. With it, an option that selects mutants (`--only`, `--gaps-of`, `--sample`, `--diff-base` or `--mutants`) selects nothing, and `--gaps-of` refuses the report of a check that ran with it. An `owns` entry that names a directory now refuses the run with exit 2 and names the entry. Before, the run was refused for another cause, such as no owner of the `--source` code. ([#472](https://github.com/TanStack/oracles/pull/472))
+
+- gap CLI: the first unmutated pass runs only the oracle files that own the selected mutants. An oracle file that owns none of the `--source` code no longer runs, and ordinary test files run only with `--ordinary`. Before, the pass ran every test file of the package. On TanStack DB, a cold check of `src/query/subset-dedupe.ts` takes 933 s instead of 1,688 s, and every mutant gets the same outcome. Each unmutated pass also takes its files from one shared queue, longest expected first, so a free context never waits while files remain. ([#467](https://github.com/TanStack/oracles/pull/467))
+
+- Make `owns` entries create obligations only for the functions they list while ([#466](https://github.com/TanStack/oracles/pull/466))
+  continuing to run properties against mutants reached through static call trees.
+  Rename the `unowned` outcome and report section to `uncovered`.
+  The streamed `note` and `summary` lines use the new name too.
+
+- `oracleProperty` requires `owns`: every oracle owns production code, so a property without an `owns` list now fails to load, as an empty or malformed list already did, and the option's type is required. Before, such a property ran and passed while the gap check judged none of its code. ([#446](https://github.com/TanStack/oracles/pull/446))
+
+  The gap check reads an `owns` list in any standard JavaScript form: a quoted, template, or computed key (`'owns'`, `['owns']`, `[KEY]` for a `const` string), the shorthand, a value in parentheses, `as`, `satisfies`, or `!`, a value reached through a `const` in scope (options passed as a variable too), the properties of each object the options spread, and spreads inside the list. A computed key whose value is another literal, such as `[0]`, is an ordinary key. A name that a `const` destructures is not read as its initializer, and a binding in an earlier `switch` clause hides a `const`, as JavaScript scopes them. Before, a quoted or computed key, or a spread `const`, silently owned nothing, and the shorthand, `as const`, and `satisfies` refused the run. A list that it still cannot read refuses the run, as before; that now includes a wrapper that builds its options in a `const` from a parameter (`const options = { owns: extra.owns }`), which before was not read at all. The reader is exported as `@tanstack/oracles/declarations`, and the lint rules use it, so lint and the gap check share one definition of an oracle file and its `owns` lists.
+
+  Add two rules to `configs.recommended`. `oracle/owns` reports an `oracleProperty` call with no argument, or whose options show that they name no `owns` list: an object, read as the gap check reads it, with no `owns` key, no spread of a value it cannot read, and no computed key it cannot read; it reports `emptyOwns` for a call whose every `owns` list is empty, which registration also refuses. `oracle/law-block` reports an oracle file (as the gap check decides it) with no block comment before its first statement, a law block with no contract (a fenced code block with a `// →` line), and a contract line whose call side uses `expect`, `assert`, `differs`, `observe`, `fc.`, or `pass`. The plugin now has `@tanstack/oracles` `>=0.0.7 <1.0.0` as a peer dependency, the first release with `@tanstack/oracles/declarations`; lint and the gap check parse with the TypeScript copy that `@tanstack/oracles` ships.
+
+- Fix three cases where the gap report's uncovered warnings did not follow the ([#470](https://github.com/TanStack/oracles/pull/470))
+  classification law:
+
+  - A mutant that no property reaches is a plain `uncovered` warning again. It
+    no longer gets a "Reached outcome (not a kill): unreached" line.
+  - The ordinary tests run, for information, only for a survivor or an unreached
+    mutant, listed or uncovered. They no longer run for an uncovered mutant whose
+    reached run timed out or crashed.
+  - `summary.md` names the failing laws that an uncovered warning keeps as a
+    blocked gap's directive names them: each in a code span, with its control
+    characters escaped. `results.json` keeps their raw test keys.
+
 ## 0.0.7
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/eslint-plugin-oracles",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "ESLint rules for oracle tests: no disabled or unit-test oracles, pure models, replayable seeds, and the production probe form",
   "author": "Kyle Mathews",
   "license": "MIT",
