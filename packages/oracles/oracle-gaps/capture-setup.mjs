@@ -21,8 +21,9 @@
 // copied into the target package, so `vitest` here is the target's own copy
 // and its `chai` is the one the tests use.
 //
-// In a mutant run, fast-check stops a property at its first failure instead
-// of shrinking it: a kill needs one failing history, not the smallest one.
+// In a mutant run, the oracle framework stops a property's unit at its first
+// failure instead of shrinking it: a kill needs one failing history, not the
+// smallest one.
 import mutationSwitch from './mutation-switch.cjs'
 import { createHook } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
@@ -259,6 +260,12 @@ function stateOf() {
   return unit ? { ...run, ...unit } : run
 }
 const state = stateOf()
+// In a mutant run, the oracle framework stops a property's unit at its first
+// failure and does not shrink it: a kill needs one failing history, not the
+// smallest one (maintainer decision, 2026-12-18). Set for every copy, as a
+// worker keeps `__oracle` globals from one copy to the next. An unmutated
+// run shrinks, so a failure it reports names its smallest history.
+globalThis.__oracleFirstFailure = state.mutant != null
 // A test-only hook for the CLI's own oracle, not for users:
 // ORACLE_GAPS_TEST_TORN_ROWS names a directory where each batch's watchdog
 // counts its polls (`state.hold`, check.mjs). A batch's closing row is then
@@ -318,7 +325,17 @@ const childLog = join(
   `child-writes-${process.pid}-${threadId}-${(globalThis.__oracleGapsCopies = (globalThis.__oracleGapsCopies ?? 0) + 1)}.log`,
 )
 let childRead = 0
+// A run whose child resolutions were not all logged cannot be stored.
 let nativeUncacheable = false
+// Native work in this file, a launch or a child's telemetry: its clocks run
+// outside this realm's wrappers, so every later test's count could follow
+// the clock (a module-load child can feed later tests).
+let nativeClocked = false
+// The processes and workers this copy launched, and how many of them checked
+// in through the preload (child-writes.mjs `S`): a launch that never checks
+// in logged none of its reads, so the copy is not stored.
+let launches = 0
+let checkedIn = 0
 /**
  * Folds the log lines that the copy's process tree wrote since the last fold,
  * in the order they were written (child-writes.mjs). A child's read of a file
@@ -363,6 +380,10 @@ function foldChildren() {
       nativeUncacheable = true
       continue
     }
+    if (op === `S`) {
+      if (key === childLog) checkedIn += 1
+      continue
+    }
     if (op === `M`) {
       // A child belongs to the test that spawned it, even if it outlives that test.
       // Late events cannot become evidence for a different test.
@@ -370,8 +391,11 @@ function foldChildren() {
       const [kind, id, value] = event.slice(2)
       const inOwner = key !== null
       // Child clocks and timers are outside this realm's wrappers. Native
-      // work is measured, but it cannot certify a count-only verdict.
-      nativeUncacheable = true
+      // work is measured, but it cannot certify a count-only verdict. Its
+      // reads are logged (child-writes.mjs and the loader's resolution
+      // inputs), so the unit stays storable (decision by Kyle Mathews,
+      // 2026-12-17).
+      nativeClocked = true
       clocked = true
       if (kind === `hit`) {
         ;(inOwner ? hits : background).add(id)
@@ -388,10 +412,10 @@ function foldChildren() {
       }
       continue
     }
-    if (op === `W`) wrote.add(key)
+    if (op === `W`) markOwn(key)
     // A child's stat or listing of a path the tree wrote before it is the
     // tree's own output too: its key names the file, as ownOutput maps it.
-    else if (!wrote.has(ownKeyOf(key)) && !reads.has(key)) reads.set(key, hash)
+    else if (!isOwn(key) && !reads.has(key)) reads.set(key, hash)
   }
   childRead += Buffer.byteLength(text.slice(0, end + 1))
   // The capture append in spin() is watched too. Consume the child event
@@ -405,7 +429,35 @@ function foldChildren() {
  */
 function ownOutput(key) {
   foldChildren()
-  return wrote.has(ownKeyOf(key))
+  return isOwn(key)
+}
+// Whether the tree wrote, or made, the path a read names: by the name it was
+// read under, or by its real path, so a read through a link the test made to
+// its own output is no input either (decision by Kyle Mathews, 2026-12-17:
+// the store keeps such runs). A missing path's real path is its directory's.
+function realKeyOf(own) {
+  if (!own.startsWith(`fs:`)) return own
+  const path = own.slice(3)
+  const original = globalThis.__oracleGapsOriginalFs
+  try {
+    return `fs:${posixOf(original.realpathSync(path))}`
+  } catch {
+    try {
+      return `fs:${posixOf(original.realpathSync(dirname(path)))}/${basename(path)}`
+    } catch {
+      return own
+    }
+  }
+}
+function isOwn(key) {
+  const own = ownKeyOf(key)
+  return wrote.has(own) || wrote.has(realKeyOf(own))
+}
+// A write marks the path as named and its real path, so a read under either
+// spelling is the tree's own.
+function markOwn(key) {
+  wrote.add(key)
+  wrote.add(realKeyOf(key))
 }
 // The write log's key for a read's key: a stat, metadata, or listing of a path
 // names the path, which the log keys as `fs:` (the tree's writes and makes).
@@ -457,7 +509,7 @@ watchReads((key, write) => {
     !ownOutput(key)
   )
     reads.set(key, key.startsWith(`env:`) ? null : inputHash(key))
-  if (write === true) wrote.add(key)
+  if (write === true) markOwn(key)
 })
 if (!globalThis.__oracleGapsChildren) {
   globalThis.__oracleGapsChildren = true
@@ -465,6 +517,7 @@ if (!globalThis.__oracleGapsChildren) {
     `${process.env.NODE_OPTIONS ?? ``} --import=${pathToFileURL(join(home, `child-writes.mjs`)).href}`.trim()
 }
 process.env.ORACLE_GAPS_CHILD_WRITES = childLog
+process.env.ORACLE_GAPS_LAUNCH = childLog
 if (state.childSources)
   process.env.ORACLE_GAPS_CHILD_SCHEMATA = state.childSources
 else delete process.env.ORACLE_GAPS_CHILD_SCHEMATA
@@ -479,6 +532,7 @@ delete process.env.ORACLE_GAPS_CHILD_TEST
 function childContext() {
   return {
     ORACLE_GAPS_CHILD_WRITES: childLog,
+    ORACLE_GAPS_LAUNCH: childLog,
     ...(state.childSources
       ? { ORACLE_GAPS_CHILD_SCHEMATA: state.childSources }
       : {}),
@@ -586,9 +640,10 @@ const fc = await import(`fast-check`).catch(() => undefined)
 if (fc) {
   // A property that takes no seed from the shared config would draw new
   // histories on every run; a global seed makes every run draw the same ones.
-  // Nothing else changes: a mutant run that stopped properties at their
-  // first failure would also stop the shrinking that a calibration checks,
-  // and fail it under every mutant.
+  // Nothing else changes: a global stop at the first failure would also
+  // stop the shrinking that a test of fast-check itself checks, and fail it
+  // under every mutant, so only the oracle framework's own units stop
+  // (`__oracleFirstFailure` above).
   fc.configureGlobal({
     ...fc.readConfigureGlobal(),
     seed: fc.readConfigureGlobal().seed ?? 20251102,
@@ -1105,12 +1160,14 @@ globalThis.__oracleGapsClock = () => {
   if (inTest && !clocked && fromTest()) clocked = true
 }
 
-// Native code can read clocks and inputs outside this realm's wrappers.
-// Keep that uncertainty for the file: a module-load child can feed later
-// tests, and telemetry loss cannot restore proof of independence or reuse.
+// Native code can read clocks outside this realm's wrappers, so a test that
+// launches a process or a worker is clocked. Its reads are logged by the
+// preload, and the launch counts until the child checks in (`launches`): a
+// child that dropped the preload keeps the copy from being stored.
 globalThis.__oracleGapsNativeClock = () => {
+  launches += 1
   if (!fromTest()) return
-  nativeUncacheable = true
+  nativeClocked = true
   clocked = true
 }
 
@@ -1166,7 +1223,7 @@ function beginTest(context) {
   siteHistories = new Map()
   route = undefined
   workBound = undefined
-  clocked = nativeUncacheable
+  clocked = nativeClocked
   inTest = true
   childOwner = `${process.pid}:${threadId}:${childLog}:${++childExecutions}`
   process.env.ORACLE_GAPS_CHILD_TEST = childOwner
@@ -1461,7 +1518,8 @@ afterAll(() => {
     .map((key) => key.slice(`fs:`.length))
   // A child process that lost a line of its log (child-writes.mjs) left the
   // marker, so the run's reads are not all here (CR-19).
-  const childLost = nativeUncacheable || existsSync(`${childLog}.lost`)
+  const childLost =
+    nativeUncacheable || checkedIn < launches || existsSync(`${childLog}.lost`)
   appendClosingRow(
     `${JSON.stringify({ file: thisFile, closed: true, at: realNow(), loaded, readAt, own, childLost, ...(skippedCopy ? { skipped: true } : {}) })}\n`,
   )

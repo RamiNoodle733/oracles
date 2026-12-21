@@ -49,6 +49,14 @@ if (log) {
       lose()
     }
   }
+  // This process checks in with the copy that launched it (`S`, with the
+  // copy's token), so the copy knows that each process it started logs its
+  // reads; a process that dropped this preload never checks in, and its copy
+  // is not stored. Its own children check in with no token: the copy counts
+  // only the launches it made (decision by Kyle Mathews, 2026-12-17, the
+  // store must keep native runs).
+  put([`S`, nativeRuntime.environmentFor().ORACLE_GAPS_LAUNCH ?? null])
+  delete process.env.ORACLE_GAPS_LAUNCH
   watchReads((key, write) => {
     if (key.startsWith(`env:`)) return
     if (write !== true) put([`R`, key, inputHash(key)])

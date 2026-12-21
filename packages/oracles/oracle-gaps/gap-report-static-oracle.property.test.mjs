@@ -649,10 +649,13 @@ function argumentFault(bad, dir, sources) {
 /** How the real CLI ends on a history's bad arguments, run in its package. */
 function argumentsRunOf(dir, plan) {
   const bad = plan.history.badArguments
+  // The history's sources without its declaration fault's outside source:
+  // each bad argument is judged alone, and the CLI reads --source before
+  // --gaps-of, so that source would refuse first (args.mjs).
   const { argv, mutantsDir, mutantFiles } = argumentFault(
     bad,
     dir,
-    sourceArgument(plan, `${dir}.link`),
+    sourceArgument({ ...plan, fault: `none` }, `${dir}.link`),
   )
   if (mutantFiles) {
     mkdirSync(mutantsDir, { recursive: true })
@@ -962,7 +965,14 @@ async function driver(plan, observe) {
   // of the scratch directory, which holds that config, as in the end-to-end
   // driver.
   const scratch = realpathSync(mkdtempSync(join(here, `.scratch-`)))
-  const dir = plan.configPlace === `parent` ? join(scratch, `pkg`) : scratch
+  // A config, or a test root, in the directory above the package puts the
+  // package in a directory `pkg` of the scratch, as the end-to-end driver
+  // does: the root's node_modules (`testRoots.parent.environments`) is then
+  // the scratch's, and nothing is written outside it.
+  const dir =
+    plan.configPlace === `parent` || plan.testRoot === `parent`
+      ? join(scratch, `pkg`)
+      : scratch
   mkdirSync(dir, { recursive: true })
   // Every package has a manifest, which the CLI refuses without (args.mjs);
   // the fixture's content is unchanged, so its histories are too.

@@ -806,6 +806,11 @@ declare global {
   // Installed by the gap report's test setup, absent otherwise. Each test
   // whose route judges production reports its property's work bound.
   var __oracleWorkBound: ((ratio: number) => void) | undefined
+  // Set by the gap report's test setup in a mutant copy, absent otherwise.
+  // A kill needs one failing history, not the smallest one, so a failing
+  // unit then stops at its first failure and does not shrink (maintainer
+  // decision, 2026-12-18).
+  var __oracleFirstFailure: boolean | undefined
 }
 
 /** The probe calls one history made: which probes it reached and which it entered. */
@@ -2743,12 +2748,15 @@ function generatedTests<THistory, TExpected, TPlan>(
     // Every unit runs the property's own arbitrary: the `generated` unit
     // draws from it alone, so the constructed list moves none of its
     // histories, and a constructed unit's one history shrinks through it.
+    // In a gap-report mutant copy, the unit stops at its first failure.
     const details = await fc.check(
       fc.asyncProperty(
         source.arbitrary,
         predicateFor(constructionOf, counts, shrinkUntil, rerun, violations),
       ),
-      run,
+      globalThis.__oracleFirstFailure === true
+        ? { ...run, endOnFailure: true }
+        : run,
     )
     recordOracleReplay(id, details)
     if (details.failed) {

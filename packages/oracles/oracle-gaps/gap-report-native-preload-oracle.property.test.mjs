@@ -92,12 +92,16 @@ async function driver(h, observe) {
   try {
     try {
       const { default: delivery } = await import('./runtime-sources.cjs')
+      // The runtime files the check copies beside the preload (check.mjs):
+      // the loader reads inputs.mjs and paths.mjs too.
       for (const name of [
         `child-schemata.cjs`,
         `child-schemata-loader.mjs`,
         `native-runtime.cjs`,
         `runtime-sources.cjs`,
         `mutation-switch.cjs`,
+        `inputs.mjs`,
+        `paths.mjs`,
       ])
         delivery.copyRuntimeSource(join(here, name), join(dir, name))
     } catch (error) {

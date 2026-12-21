@@ -142,6 +142,11 @@ const SLOW_MS = 3000
 // The mutant budget for the runs that confirm cut-off copies (`--mutant-limit`,
 // G1, 2026-11-11), as the CLI's floor.
 const MUTANT_LIMIT_MS = 15000
+// A mutant's limit, in ms of its copies' run time (L15, decided by Kyle
+// Mathews, GitHub KyleAMathews, 2026-12-15 and 2026-12-17; plan.mjs
+// MUTANT_LIMIT_MS): a copy's limit is the smaller of its backstop and what is
+// left, and a copy that the limit cuts is `out of time` and ends the copies.
+const COPIES_LIMIT_MS = 10_000
 // The slow waits a drawn test holds: SLOW_MS and the 16 s wait.
 const SLOW_WAITS = [SLOW_MS, 16_000]
 // The per-history backstop's floor (B2, M 2026-11-23): a copy's start and its
@@ -2671,7 +2676,8 @@ const witness = [
     ],
   },
   // A test that never calls this function judges what an earlier test
-  // stored from it, so it sees the mutant through shared state.
+  // stored from it. It reaches no site, so a mutant's copies never run it,
+  // and the mutant is not judged (decision by Kyle Mathews, 2026-12-18).
   {
     id: `w_prop`,
     owners: [`a`],
@@ -2893,7 +2899,11 @@ const witness = [
   // warmed the cache, observes the same and does one call more, so the
   // runner owes a selection only where it reproduces the whole file's work
   // as well as its observations. Its `drop-not` mutant writes again in the
-  // whole file (`extra-work`), and writes nothing in such a selection.
+  // whole file, and writes nothing in such a selection. A mutant's copies
+  // run only its reaching tests (L3), and `w_unseen`'s test reaches no
+  // site of it, so its copies run cold, compared with the warm whole file:
+  // the `drop-not` mutant's extra work is not seen there (`not-observed`),
+  // and the forced `if`'s still is (`extra-work`).
   // It is the last test of its file, so its selection holds no
   // nondeterministic test, which would fail any selection to reproduce.
   {
@@ -5055,9 +5065,12 @@ function interpret(plan, fnId, x, sites, active) {
   // Module state as a freshly loaded module has it: an empty cache, and
   // the labels `w_load` wrote at load, under the same mutant.
   // A function that runs after an earlier test of its file cached its
-  // input (`w_cold`) finds the entry there.
+  // input (`w_cold`) finds the entry there, except in a mutant's copy that
+  // runs without that test (`active.cold`, L3).
   const memo = new Map(
-    plan.functions.find((f) => f.id === fnId)?.warm ? [[x, `warm`]] : [],
+    plan.functions.find((f) => f.id === fnId)?.warm && !active?.cold
+      ? [[x, `warm`]]
+      : [],
   )
   const loaded = () => {
     // The module loaded outside any test, so its load counts no work.
@@ -5919,6 +5932,10 @@ function judge(
   // copy runs (C 2026-11-23, "Count-cut label precedence", step 1).
   let lawCut = false
   let spent = 0
+  // The time the copies have waited, of the mutant's limit (L15). A fixture's
+  // copies spend milliseconds apart from their waits, so only waits count.
+  let elapsed = 0
+  let timeCut = false
   for (const file of files) {
     if (lawCuts(file) && lawSpins.get(file).at === `start`) {
       lawCut = true
@@ -5936,6 +5953,18 @@ function judge(
     const before = []
     for (const r of runs.filter((x) => x.t.file === file)) {
       if (r.slowed) slowed.set(file, r.t.slowMs ?? SLOW_MS)
+      // A run whose wait where its output differs reaches what is left of the
+      // limit is cut there, before it judges (L15): its file's earlier runs
+      // keep their verdicts, and no later copy runs.
+      const wait = r.slowed && !r.hang ? (r.t.slowMs ?? SLOW_MS) : 0
+      if (wait > 0 && wait >= COPIES_LIMIT_MS - elapsed) {
+        timeCut = true
+        hung.add(file)
+        early.push(...before.flatMap((b) => b.verdicts))
+        ended = true
+        break
+      }
+      elapsed += wait
       // A test whose calls pass its call budget is cut by count, where the
       // run goes past it (the CLI's spin row; the budget is per test). An
       // authored mutant's copy counts calls too (issue #167), so it spins as
@@ -5992,8 +6021,17 @@ function judge(
       lawCut = true
       break
     }
+    // A hang that only a clock ends is cut by the smaller of its backstop and
+    // what is left of the limit (L15). A copy's backstop is the history's
+    // plus 300 s for each second its file ran unmutated (plan.mjs
+    // `backstopMs`), which passes the 10 s for any file that runs, so a hang in
+    // a mutant's copy is always the limit's cut.
     if (wallCut) {
-      gapCause ??= `backstop`
+      gapCause ??= `out of time`
+      break
+    }
+    if (timeCut) {
+      gapCause ??= `out of time`
       break
     }
     if (countGap) {
@@ -6059,10 +6097,10 @@ function judge(
     [...slowed.values()].reduce((sum, ms) => sum + ms, 0) >= MUTANT_LIMIT_MS
   )
     return `timeout`
-  // No wall-clock budget decides here (maintainer decision, deterministic
-  // cuts, option A, 2026-11-14): a slow copy runs to its end, and the mutant
-  // budget is a work count (above). The wall-clock backstops report a gap no
-  // history here reaches, so a slow owner's wait never makes a timeout.
+  // No other wall-clock budget decides here (maintainer decision,
+  // deterministic cuts, option A, 2026-11-14): a slow copy within the
+  // mutant's limit (L15, above) runs to its end, and the work budget is a
+  // count (above).
   if (reproducible.length > 0) return `agreement-only-kill`
   if (verdicts(`random`).length > 0) return `random-only-kill`
   if (verdicts(`unknown`).length > 0) return `unregistered-kill`
@@ -6722,18 +6760,66 @@ function model(plan) {
       )
     )
       return `setup-error`
+    // A test that only judges what an earlier test stored (`judgesShared`)
+    // calls no production code, so it reaches no site, and a mutant's
+    // copies, which run only its reaching tests, never run it: its mutant is
+    // a survivor (decision by Kyle Mathews, 2026-12-18, "these tests are
+    // just bad").
     const reaching = atLoad
       ? tests
-      : tests.filter((t) =>
-          partsOf(t).some((part) =>
-            interpret(plan, t.fn, part.input, sites).reached.has(site.id),
-          ),
+      : tests.filter(
+          (t) =>
+            !t.judgesShared &&
+            partsOf(t).some((part) =>
+              interpret(plan, t.fn, part.input, sites).reached.has(site.id),
+            ),
         )
-    if (reaching.every((t) => t.flaky)) return `indeterminate`
+    // Code that runs at load infects every test of its file, and a
+    // nondeterministic test's infection judges nothing.
+    const infectedIn =
+      tests.some(
+        (t) =>
+          !t.flaky &&
+          partsOf(t).some((part) =>
+            interpret(plan, t.fn, part.input, sites).infected.has(site.id),
+          ),
+      ) ||
+      (tests.length > 0 && loadRuns.some((run) => run.infected.has(site.id)))
+    // An operator mutant's copies run only its reaching tests, and never a
+    // calibration; a site that ran at load runs its owner files whole (L3
+    // and the order, decisions by Kyle Mathews, 2026-12-17; plan.mjs
+    // `judgeSequence`). With no deterministic test left to compare, the
+    // mutant is indeterminate (classify.mjs), unless it changes nothing:
+    // no owner test's unmutated run, a calibration's or a nondeterministic
+    // test's included, saw it change a value, and no nondeterministic test
+    // reaches it. Then it is judged without a run, as a survivor (law 4;
+    // plan.mjs `changesNothing`).
+    const judging = atLoad
+      ? tests
+      : reaching.filter((t) => t.route !== `calibration`)
+    // The runtime records a change where an `if`'s condition took the
+    // outcome its mutant forces away, a comparison's operators disagreed, or
+    // a `?.` read a nullish object, and wherever any other mutant was
+    // reached (mutation-switch.cjs).
+    const measured =
+      site.operator === `if-true` ||
+      site.operator === `if-false` ||
+      site.operator === `optional-chain` ||
+      (site.operator === `binary-swap` && site.role === `swap`)
+    const changesNothing =
+      !atLoad &&
+      !reaching.some((t) => t.flaky) &&
+      !tests.some((t) =>
+        partsOf(t).some((part) => {
+          const run = interpret(plan, t.fn, part.input, sites)
+          return (measured ? run.infected : run.reached).has(site.id)
+        }),
+      )
+    if (judging.every((t) => t.flaky) && !changesNothing) return `indeterminate`
     const judged = {}
     const kind = judge(
       plan,
-      tests,
+      judging,
       sites,
       { site: site.id },
       { detail: judged, lawSpins: lawSpinsAt(site) },
@@ -6749,7 +6835,15 @@ function model(plan) {
     // A test that reached it did more work, though nothing it observed
     // changed: the mutant deleted a shortcut for speed (maintainer decision,
     // 2026-11-12), which only a work bound sees.
-    if (runsOf(plan, reaching, sites, { site: site.id }).some((r) => r.rose))
+    // A function whose input an earlier test of its file cached (`warm`,
+    // `w_cold`) runs cold in its copies, which run only its reaching tests
+    // (L3, decisions by Kyle Mathews, 2026-12-17), against the work of the
+    // whole file's run, where it ran warm.
+    const cold =
+      !atLoad && Boolean(plan.functions.find((f) => f.id === site.fnId)?.warm)
+    if (
+      runsOf(plan, reaching, sites, { site: site.id, cold }).some((r) => r.rose)
+    )
       return `extra-work`
     // The survivor classes (classify.mjs): an `if` whose line one outcome
     // never took, a comparison no owner test infected, and otherwise an
@@ -6773,17 +6867,6 @@ function model(plan) {
       site.logical === true
     )
       return `not-distinguished`
-    // Code that runs at load infects every test of its file, and a
-    // nondeterministic test's infection judges nothing.
-    const infectedIn =
-      tests.some(
-        (t) =>
-          !t.flaky &&
-          partsOf(t).some((part) =>
-            interpret(plan, t.fn, part.input, sites).infected.has(site.id),
-          ),
-      ) ||
-      (tests.length > 0 && loadRuns.some((run) => run.infected.has(site.id)))
     if (isIf) return infectedIn ? `not-observed` : `branch-never-taken`
     if (comparison && !infectedIn) return `not-infected`
     return `not-observed`

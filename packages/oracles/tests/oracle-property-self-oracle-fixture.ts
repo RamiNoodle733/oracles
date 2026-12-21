@@ -419,6 +419,12 @@ export type SyntheticSpec = {
   snapshotCheck?: boolean
   /** The check compares two equal lists 20,000 links deep with differs. */
   deepCheck?: boolean
+  /**
+   * Its file runs as a gap-report mutant copy runs: the switch
+   * `globalThis.__oracleFirstFailure` is on, so a failing unit stops at its
+   * first failure.
+   */
+  firstFailure?: boolean
 }
 
 /** One item of the synthetic language, mostly an ordinary one. */
@@ -1225,6 +1231,14 @@ export function syntheticProperty(spec: SyntheticSpec): void {
     })
     afterAll(() => {
       Math.random = random
+    })
+  }
+  if (spec.firstFailure) {
+    beforeAll(() => {
+      globalThis.__oracleFirstFailure = true
+    })
+    afterAll(() => {
+      delete globalThis.__oracleFirstFailure
     })
   }
   const id = spec.unregistered ? `self-oracle.unregistered` : spec.id

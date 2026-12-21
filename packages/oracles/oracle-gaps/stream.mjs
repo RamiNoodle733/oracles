@@ -110,6 +110,11 @@ export const replayLines = (words, platform = process.platform) => {
   ]
 }
 
+// One command as its platform's shell reads it: a POSIX line, or on Windows
+// a PowerShell line (summary.md's command that times a test, report.mjs).
+export const commandLine = (words, platform = process.platform) =>
+  words.map(platform === `win32` ? powerShellWord : shellWord).join(` `)
+
 // A control character, or a line or paragraph separator, as its `\uXXXX`
 // escape: the line stays one line, and the escape is regular-expression
 // syntax for the same character.
@@ -129,7 +134,7 @@ export const escapeControls = (text) =>
 // the exact test is carried by ORACLE_UNIT where a line sets it (review option
 // c, a coordinator ruling).
 const SHELL_HOSTILE = /["%!\u2018\u2019\u201A\u201B]/g
-const replayPattern = (names) =>
+export const replayPattern = (names) =>
   `^${names
     .map((name) =>
       name.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`).replace(SHELL_HOSTILE, `.`),

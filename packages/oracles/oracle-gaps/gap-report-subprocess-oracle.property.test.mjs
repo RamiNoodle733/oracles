@@ -32,7 +32,7 @@ import ts from 'typescript-for-tanstack-oracles'
 import fc from 'fast-check'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { differs, oracleProperty, pass } from '../src/index.js'
 import mutationSwitch from './mutation-switch.cjs'
@@ -609,11 +609,16 @@ oracleProperty({
 })
 
 // Native resolution can consult package exports, imports and missing paths
-// before load() sees a file. Those hidden reads are not a complete cache key.
-// Until that key is observed, every non-builtin resolution marks its unit
-// uncacheable before forwarding, including a resolution that rejects. Builtins
-// consult no package files. Either the log event or lost-input marker survives
-// a failure of the other telemetry channel; logging never changes delegation.
+// before load() sees a file. Those reads decide which file an import names,
+// so the loader logs them as the unit's inputs: the nearest package.json of
+// the importing file and of the resolved file (each package.json looked for
+// on the way, and the one found), every node_modules directory a bare
+// import's lookup passes, the resolved file, and, for a relative or file
+// import that fails, the path it named. A unit is uncacheable only when that
+// log cannot be written (`<log>.lost`). Builtins and data: imports read no
+// file. Logging never changes delegation. (Decision by Kyle Mathews,
+// 2026-12-17: the store must keep native runs, "gotta be fast"; it replaces
+// the mark that made every non-builtin resolution uncacheable.)
 const loaderResolutionKinds = [`builtin`, `relative`, `file`, `package`, `data`]
 const loaderResolutionModes = [
   `off`,
@@ -626,27 +631,74 @@ const loaderResolutionArbitrary = fc.record({
   mode: fc.constantFrom(...loaderResolutionModes),
   reject: fc.boolean(),
   tag: fc.integer({ min: 0, max: 99 }),
+  // Where a bare import's package is installed: beside the importing file,
+  // or one directory up, so the lookup passes an absent node_modules first.
+  installedAt: fc.constantFrom(`app`, `root`),
 })
 const loaderResolutionRequest = (h) =>
   ({
     builtin: `node:fs`,
     relative: `./dep-${h.tag}.mjs`,
-    file: `file:///virtual/dep-${h.tag}.mjs`,
+    // A file URL as the platform spells an absolute path: on Windows with the
+    // current drive, which the driver names back to /virtual.
+    file: pathToFileURL(`/virtual/dep-${h.tag}.mjs`).href,
     package: `dep-${h.tag}`,
     data: `data:text/javascript,export default ${h.tag}`,
   })[h.kind]
+// The fixture, under the driver's directory `<dir>`: `<dir>/package.json`,
+// the importing file `<dir>/app/main.mjs`, and the package `dep-<tag>`,
+// with its own package.json, in `<dir>/app/node_modules` or
+// `<dir>/node_modules`.
+const packageDirOf = (h) =>
+  `<dir>/${h.installedAt === `app` ? `app/` : ``}node_modules/dep-${h.tag}`
+const resolvedOf = (h) =>
+  h.kind === `package`
+    ? `${packageDirOf(h)}/index.mjs`
+    : h.kind === `file`
+      ? `/virtual/dep-${h.tag}.mjs`
+      : `<dir>/dep-${h.tag}.mjs`
+// The inputs a resolution logs, as the law names them.
+const resolutionKeys = (h) => {
+  if (h.kind === `builtin` || h.kind === `data`) return []
+  const keys = [
+    `stat:<dir>/app/package.json`,
+    `stat:<dir>/package.json`,
+    `fs:<dir>/package.json`,
+  ]
+  if (h.kind === `package`) {
+    keys.push(`stat:<dir>/app/node_modules/dep-${h.tag}`)
+    if (h.installedAt === `root`)
+      keys.push(`stat:<dir>/node_modules/dep-${h.tag}`)
+  }
+  if (h.reject) {
+    if (h.kind === `relative`) keys.push(`stat:<dir>/app/dep-${h.tag}.mjs`)
+    if (h.kind === `file`) keys.push(`stat:/virtual/dep-${h.tag}.mjs`)
+  } else {
+    const resolved = resolvedOf(h)
+    keys.push(`fs:${resolved}`)
+    if (h.kind === `package`)
+      keys.push(
+        `stat:${packageDirOf(h)}/package.json`,
+        `fs:${packageDirOf(h)}/package.json`,
+      )
+    else if (h.kind === `file`)
+      keys.push(`stat:/virtual/package.json`, `stat:/package.json`)
+  }
+  return [...new Set(keys)].sort()
+}
 const loaderResolutionState = (h) => [
   `resolution ${h.kind}`,
   `telemetry ${h.mode}`,
   ...(h.reject ? [`failed resolution`] : []),
+  ...(h.kind === `package` ? [`package installed at ${h.installedAt}`] : []),
 ]
 oracleProperty({
   id: `oracle-gaps.native-resolution`,
   owns: [`oracle-gaps/child-schemata-loader.mjs`],
   law: {
-    statement: `Before delegating a non-builtin native resolution, the harness makes its unit ineligible for cache reuse, including when resolution fails; builtin resolution adds no such mark, and telemetry failures preserve the delegated result or error.`,
-    authority: `The gap CLI's adopted cold-versus-cached equality law in gap-report-oracle.property.test.mjs; Node module customization resolve(specifier, context, nextResolve) and node:module isBuiltin.`,
-    limits: `One controlled resolution per history and existing writable log parent directories. Lost marker or log append can fail independently; simultaneous loss of both channels follows the existing lost-telemetry limit. Native selected-source, dependency, exports-redirection and missing-dependency edits have receiving cache histories in gap-report-transport-oracle.property.test.mjs.`,
+    statement: `A non-builtin native resolution logs, as its unit's inputs and with their hashes, the nearest package.json of the importing file and of the resolved file (each package.json looked for on the way, and the one found), every node_modules directory a bare import's lookup passes up to the one it finds, the resolved file, and, when a relative or file import fails, the path it named; it never makes its unit uncacheable except when that log cannot be written. Builtin and data: imports log nothing, and logging preserves the delegated result or error.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: the store must keep native runs ("gotta be fast"), replacing the mark that made every non-builtin resolution uncacheable; the gap CLI's adopted cold-versus-cached equality law (gap-report-oracle.property.test.mjs, and oracle-gaps.native-cache-inputs); Node module customization resolve(specifier, context, nextResolve), node:module isBuiltin, and Node's ESM resolution (package scope lookup, node_modules lookup).`,
+    limits: `One controlled resolution per history, with a fake delegate; the inputs are those of Node's default ESM resolver for relative, file, bare and data: imports, not of a custom resolver or of CommonJS require. Conditions, the environment and Node's flags are not logged: a change to them restarts the daemon. Native selected-source, dependency, exports-redirection and missing-dependency edits have receiving cache histories in gap-report-transport-oracle.property.test.mjs.`,
   },
   histories: {
     arbitrary: loaderResolutionArbitrary,
@@ -657,6 +709,8 @@ oracleProperty({
       ...loaderResolutionKinds.map((kind) => `resolution ${kind}`),
       ...loaderResolutionModes.map((mode) => `telemetry ${mode}`),
       `failed resolution`,
+      `package installed at app`,
+      `package installed at root`,
     ],
     constructed: [
       ...loaderResolutionKinds.map((kind) => ({
@@ -679,12 +733,26 @@ oracleProperty({
           reject: true,
         }),
       },
+      ...[`app`, `root`].map((installedAt) => ({
+        name: `a package installed at ${installedAt}`,
+        enters: [`package installed at ${installedAt}`, `resolution package`],
+        build: (base) => ({
+          ...base,
+          mode: `healthy`,
+          kind: `package`,
+          reject: false,
+          installedAt,
+        }),
+      })),
     ],
   },
   model: (h) => ({
     calls: 1,
     request: loaderResolutionRequest(h),
-    context: { conditions: [`condition-${h.tag}`] },
+    context: {
+      conditions: [`condition-${h.tag}`],
+      parentURL: `file://<dir>/app/main.mjs`,
+    },
     status: h.reject ? `rejected` : `returned`,
     result: h.reject
       ? {
@@ -693,20 +761,46 @@ oracleProperty({
           message: `missing-${h.tag}`,
         }
       : {
-          url: `file:///virtual/${h.tag}.mjs`,
+          url: `file://${resolvedOf(h)}`,
           format: `module`,
           shortCircuit: false,
         },
     unexpectedWrites: 0,
-    uncacheable: h.mode !== `off` && h.kind !== `builtin`,
-    uncacheableAtDelegation: h.mode !== `off` && h.kind !== `builtin`,
+    // Off, the loader logs nothing; healthy, or with the marker blocked, it
+    // logs the inputs; with the log blocked, it marks the unit lost.
+    keys: h.mode === `off` || h.mode === `log blocked` ? [] : resolutionKeys(h),
+    hashed: true,
+    uncacheable: h.mode === `log blocked` && resolutionKeys(h).length > 0,
   }),
   driver: async (h, observe) => {
-    const dir = mkdtempSync(join(tmpdir(), `gap-resolve-`))
+    const dir = loaderFs.realpathSync(
+      mkdtempSync(join(tmpdir(), `gap-resolve-`)),
+    )
+    // The driver's directory and the file import's `/virtual`, as the model
+    // names them, in a URL (which on Windows has a drive and percent-encodes
+    // a short name's `~`) and in a logged path, whose separators and root
+    // (on Windows, the current drive's) are the platform's.
+    const dirURL = pathToFileURL(dir).href
+    const virtualURL = pathToFileURL(`/virtual`).href
+    const named = (text) =>
+      text
+        .replaceAll(dirURL, `file://<dir>`)
+        .replaceAll(virtualURL, `file:///virtual`)
+    const root = resolve(`/`)
+    const namedPath = (path) =>
+      path
+        .replaceAll(dir, `<dir>`)
+        .replaceAll(`:${root}`, `:/`)
+        .replaceAll(sep, `/`)
     try {
       const manifest = join(dir, `sources.json`),
         log = join(dir, `events.jsonl`)
       writeFileSync(manifest, `[]`)
+      writeFileSync(join(dir, `package.json`), `{}`)
+      loaderFs.mkdirSync(join(dir, `app`))
+      const packageDir = packageDirOf(h).replace(`<dir>`, dir)
+      loaderFs.mkdirSync(packageDir, { recursive: true })
+      writeFileSync(join(packageDir, `package.json`), `{"name":"dep"}`)
       if (h.mode === `marker blocked`) loaderFs.mkdirSync(`${log}.lost`)
       if (h.mode === `log blocked`) loaderFs.mkdirSync(log)
       initialize({
@@ -715,40 +809,26 @@ oracleProperty({
         ...(h.mode === `off` ? {} : { log }),
       })
       const specifier = loaderResolutionRequest(h)
-      const context = { conditions: [`condition-${h.tag}`] }
+      const context = {
+        conditions: [`condition-${h.tag}`],
+        parentURL: pathToFileURL(join(dir, `app`, `main.mjs`)).href,
+      }
       let calls = 0,
         seen,
         result,
         status
-      const cacheMark = () => {
-        let logged = false,
-          marked = false
-        try {
-          logged = loaderFs
-            .readFileSync(log, `utf8`)
-            .split(`\n`)
-            .some((line) => line && JSON.parse(line)[0] === `U`)
-        } catch {
-          /* The marker can carry the mark. */
-        }
-        try {
-          marked = loaderFs.statSync(`${log}.lost`).isFile()
-        } catch {
-          /* The log can carry the mark. */
-        }
-        return logged || marked
-      }
-      let uncacheableAtDelegation
       const next = async (_specifier, given) => {
-        uncacheableAtDelegation = cacheMark()
         calls++
-        seen = { request: _specifier, context: given }
+        seen = {
+          request: _specifier,
+          context: JSON.parse(named(JSON.stringify(given))),
+        }
         if (h.reject)
           throw Object.assign(new Error(`missing-${h.tag}`), {
             code: `ERR_MODULE_NOT_FOUND`,
           })
         return {
-          url: `file:///virtual/${h.tag}.mjs`,
+          url: pathToFileURL(resolvedOf(h).replace(`<dir>`, dir)).href,
           format: `module`,
           shortCircuit: false,
         }
@@ -774,12 +854,11 @@ oracleProperty({
       )
       syncBuiltinESMExports()
       try {
-        // An absent hook has Node's default transparent delegation. This made
-        // the strengthened law RED before the resolve hook was added.
         result = await (loaderAPI.resolve
           ? loaderAPI.resolve(specifier, context, next)
           : next(specifier, context))
         status = `returned`
+        result = JSON.parse(named(JSON.stringify(result)))
       } catch (error) {
         status = `rejected`
         result = { name: error.name, code: error.code, message: error.message }
@@ -787,20 +866,21 @@ oracleProperty({
         for (const spy of guardedWrites) spy.mockRestore()
         syncBuiltinESMExports()
       }
-      let logged = false,
-        marked = false
+      let lines = []
       try {
-        logged = loaderFs
+        lines = loaderFs
           .readFileSync(log, `utf8`)
           .split(`\n`)
-          .some((line) => line && JSON.parse(line)[0] === `U`)
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
       } catch {
-        /* The other channel must carry the mark. */
+        /* No log: the marker must carry what was lost. */
       }
+      let marked = false
       try {
         marked = loaderFs.statSync(`${log}.lost`).isFile()
       } catch {
-        /* The other channel must carry the mark. */
+        /* The log carries the inputs. */
       }
       for (const state of loaderResolutionState(h)) observe(`reach`, state)
       observe(`result`, {
@@ -809,8 +889,18 @@ oracleProperty({
         status,
         result,
         unexpectedWrites,
-        uncacheable: logged || marked,
-        uncacheableAtDelegation,
+        keys: [
+          ...new Set(
+            lines
+              .filter((line) => line[0] === `R`)
+              .map((line) => namedPath(line[1])),
+          ),
+        ].sort(),
+        hashed: lines.every(
+          (line) =>
+            line[0] === `R` && typeof line[2] === `string` && line[2] !== ``,
+        ),
+        uncacheable: lines.some((line) => line[0] === `U`) || marked,
       })
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -825,23 +915,41 @@ oracleProperty({
     ) ?? pass,
   calibrations: [
     {
-      name: `cache mark arrives after delegation`,
+      // The earlier mark: every non-builtin resolution uncacheable.
+      name: `native resolution makes its unit uncacheable`,
       law: `native cache safety`,
-      history: { constructed: `missing dependency` },
+      history: { constructed: `native relative` },
+      corrupt: (trace) =>
+        trace.map((row) =>
+          row.checkpoint === `result`
+            ? { ...row, value: { ...row.value, uncacheable: true } }
+            : row,
+        ),
+    },
+    {
+      // A resolution that logs the resolved file alone: an exports edit or a
+      // closer package goes unseen.
+      name: `a resolution logs only its file`,
+      law: `native cache safety`,
+      history: { constructed: `a package installed at root` },
       corrupt: (trace) =>
         trace.map((row) =>
           row.checkpoint === `result`
             ? {
                 ...row,
-                value: { ...row.value, uncacheableAtDelegation: false },
+                value: {
+                  ...row.value,
+                  keys: row.value.keys.filter((key) => key.startsWith(`fs:`)),
+                },
               }
             : row,
         ),
     },
     {
-      name: `native resolution stays cacheable`,
+      // A lost log that leaves the unit cacheable.
+      name: `a lost log keeps its unit cacheable`,
       law: `native cache safety`,
-      history: { constructed: `missing dependency` },
+      history: { constructed: `channel log blocked` },
       corrupt: (trace) =>
         trace.map((row) =>
           row.checkpoint === `result`

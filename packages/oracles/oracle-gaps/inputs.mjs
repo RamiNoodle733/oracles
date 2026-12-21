@@ -19,7 +19,7 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { posix } from './paths.mjs'
 
@@ -230,7 +230,7 @@ const spelledAbsolute = (path) =>
 // marker of a mid-run check, and Vitest's results caches (`.vite/vitest` and
 // `.vitest-cache`, rewritten by every run of Vitest with the run's timings, so
 // no run finds the same text; a nested run of Vitest writes them too).
-const isRunnerFile = (path) =>
+export const isRunnerFile = (path) =>
   /\/\.oracle-gaps-\d+[-/]/.test(path) ||
   path.endsWith(`/.oracle-gaps-midrun.txt`) ||
   /\/node_modules\/\.vite\/vitest\//.test(path) ||
@@ -381,14 +381,28 @@ export function watchReads(record) {
         const mark = watched(path, `write`, [], name)
         if (mark !== undefined) mark()
       }
+      // A recursive mkdir returns the first directory it made: it made each
+      // directory from that one to its target, so each is the run's own
+      // (decision by Kyle Mathews, 2026-12-17: the store keeps such runs).
+      const madeAll = (target, value) => {
+        if (returned) return made(value)
+        if (typeof value === `string` && typeof target === `string`) {
+          const first = resolve(value)
+          const within = (path) =>
+            path === first || path.startsWith(`${first}${sep}`)
+          for (let at = resolve(target); within(at); at = dirname(at)) made(at)
+          return
+        }
+        made(target)
+      }
       owner[name] = keepProperties(call, function (target, ...rest) {
         const result = call.call(this, target, ...rest)
         if (result && typeof result.then === `function`)
           return result.then((value) => {
-            made(returned ? value : target)
+            madeAll(target, value)
             return value
           })
-        made(returned ? result : target)
+        madeAll(target, result)
         return result
       })
     }

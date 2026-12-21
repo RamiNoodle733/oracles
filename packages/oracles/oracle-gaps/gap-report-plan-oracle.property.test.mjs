@@ -53,11 +53,17 @@
 import fc from 'fast-check'
 import { differs, oracleProperty, pass } from '../src/index.js'
 import {
+  copyLimitMs,
+  stepOf as productionStep,
   firstPassFiles,
   firstPassOwners,
+  judgeSequence,
   judgedSources,
   judgingFiles,
+  leftOf,
   sourceOwnersOf,
+  spentBy,
+  storedFits,
 } from './plan.mjs'
 
 const OWNERS_ONLY = `owners only`
@@ -815,6 +821,619 @@ oracleProperty({
           row.checkpoint === `owners`
             ? { ...row, value: [`o/a.test.ts`, `o/b.test.ts`] }
             : row,
+        ),
+    },
+  ],
+})
+
+// The tests of one owner file, in file order, for a mutant's judge sequence
+// (L3 and the order, decisions by Kyle Mathews, 2026-12-17). Each test is a
+// named history, a generated unit, or a name that only looks like one; it has
+// an unmutated time; and it reached the mutant's site or did not.
+const SEQUENCE = `judge sequence`
+const FILE = `tests/a.test.ts`
+// Times on both sides of the coarse steps' edges (under 100 ms, then
+// doubling from 100 ms).
+const TIMES = [
+  0, 1, 99, 100, 199, 200, 205, 300, 400, 800, 999, 1000, 2500, 82_000,
+]
+const testArbitrary = fc.record({
+  kind: fc.constantFrom(
+    `named`,
+    `named`,
+    `generated`,
+    `decoy`,
+    `calibration`,
+    `determinism`,
+  ),
+  ms: fc.constantFrom(...TIMES),
+  reaching: fc.constantFrom(true, true, false),
+})
+const sequenceArbitrary = fc.record({
+  tests: fc.array(testArbitrary, { minLength: 1, maxLength: 9 }),
+  // The file's own load reached the site.
+  background: fc.constantFrom(false, false, false, true),
+})
+// Each test's key: a generated unit of fixed seed i or of the random seed, a
+// named history, a calibration, a determinism unit, or a decoy whose name
+// holds `generated` or `calibration` but is a named history.
+const keyOf = (test, i) =>
+  `${FILE} > p > ${
+    {
+      named: [`fixed seed 1: h${i}`, `random seed: h${i}`][i % 2],
+      // A calibration or determinism unit whose name also ends as a
+      // generated unit's is still a calibration or determinism unit.
+      calibration: [
+        `calibration: c${i}`,
+        `inner > calibration: c${i}`,
+        `calibration: c${i} > random seed: generated`,
+      ][i % 3],
+      determinism: [
+        `determinism: constructed history: h${i}`,
+        `determinism: generated ${i}`,
+        `determinism: d${i} > fixed seed ${i}: generated`,
+      ][i % 3],
+      generated:
+        i % 2 === 0
+          ? `fixed seed ${i}: generated`
+          : `inner > random seed: generated`,
+      decoy: [
+        `calibration ${i}: random seed: generated`,
+        `fixed seed ${i}: generated twice`,
+      ][i % 2],
+    }[test.kind]
+  }`
+// A random seed's generated unit is named once a file, so a second one is a
+// decoy.
+const testsOf = (h) => {
+  let randomSeen = false
+  return h.tests.map((test, i) => {
+    let kind = test.kind
+    if (kind === `generated` && i % 2 === 1) {
+      if (randomSeen) kind = `named`
+      randomSeen = true
+    }
+    return { ...test, kind, key: keyOf({ kind }, i), i }
+  })
+}
+// A time's coarse step: under 100 ms is 0, then 100 ms doubling (100, 200,
+// 400, ...), so noise in a fast test's time orders nothing.
+const stepOf = (ms) => {
+  if (ms < 100) return 0
+  let step = 100
+  while (step * 2 <= ms) step *= 2
+  return step
+}
+// The model: the reaching tests but calibrations, named histories (decoys
+// included) before generated units and those before determinism units, each
+// group by its tests' steps with ties in file order; a chunk closes once its
+// steps reach the larger of 1 s and the steps of all chunks before it, or at
+// its group's end; each chunk runs in file order.
+const sequenceModel = (h) => ({
+  steps: testsOf(h).map((t) => stepOf(t.ms)),
+  ...chunksModel(h),
+})
+const chunksModel = (h) => {
+  if (h.background) return { chunks: null }
+  const reached = testsOf(h).filter((t) => t.reaching)
+  const byTime = (x, y) => stepOf(x.ms) - stepOf(y.ms) || x.i - y.i
+  const groups = [
+    reached
+      .filter((t) => t.kind === `named` || t.kind === `decoy`)
+      .sort(byTime),
+    reached.filter((t) => t.kind === `generated`).sort(byTime),
+    reached.filter((t) => t.kind === `determinism`).sort(byTime),
+  ]
+  const chunks = []
+  let before = 0
+  for (const group of groups) {
+    let open = []
+    let time = 0
+    for (const test of group) {
+      open.push(test)
+      time += stepOf(test.ms)
+      if (time >= Math.max(1000, before)) {
+        chunks.push(open)
+        before += time
+        open = []
+        time = 0
+      }
+    }
+    if (open.length > 0) {
+      chunks.push(open)
+      before += time
+    }
+  }
+  return {
+    chunks: chunks.map((chunk) =>
+      [...chunk].sort((x, y) => x.i - y.i).map((t) => t.key),
+    ),
+  }
+}
+const sequenceReach = (h) => {
+  const states = []
+  if (h.background) return [`the file's load reached the site`]
+  const tests = testsOf(h)
+  const reached = tests.filter((t) => t.reaching)
+  if (reached.length === 0) states.push(`no test reached the site`)
+  if (tests.some((t) => !t.reaching) && reached.length > 0)
+    states.push(`a test that did not reach the site`)
+  if (
+    reached.some((t) => t.kind === `generated`) &&
+    reached.some((t) => t.kind !== `generated`)
+  )
+    states.push(`named and generated tests`)
+  if (reached.some((t) => t.kind === `decoy`)) states.push(`a decoy name`)
+  if (reached.some((t) => t.kind === `calibration`))
+    states.push(`a calibration that reached the site`)
+  if (
+    reached.some((t) => t.kind === `determinism`) &&
+    reached.some((t) => t.kind !== `determinism` && t.kind !== `calibration`)
+  )
+    states.push(`a determinism unit beside a history`)
+  const model = chunksModel(h).chunks
+  if (model.length >= 3) states.push(`three chunks or more`)
+  // Two reaching tests of one group whose times differ inside one step.
+  if (
+    reached.some((x) =>
+      reached.some(
+        (y) =>
+          x.i < y.i &&
+          x.ms > y.ms &&
+          stepOf(x.ms) === stepOf(y.ms) &&
+          (x.kind === `generated`) === (y.kind === `generated`),
+      ),
+    )
+  )
+    states.push(`times that differ inside one step`)
+  if (tests.some((t) => t.ms >= 100 && stepOf(t.ms) === t.ms))
+    states.push(`a time on a step's edge`)
+  if (
+    model.some((chunk) => {
+      const order = chunk.map((key) => reached.find((t) => t.key === key))
+      return order.some(
+        (t, k) => k > 0 && stepOf(t.ms) < stepOf(order[k - 1].ms),
+      )
+    })
+  )
+    states.push(`a chunk whose file order is not its time order`)
+  return states
+}
+const reachingTest = (kind, ms) => ({ kind, ms, reaching: true })
+
+oracleProperty({
+  id: `oracle-gaps.plan.judge-sequence`,
+  owns: [
+    `oracle-gaps/plan.mjs#judgeSequence`,
+    `oracle-gaps/plan.mjs#isGenerated`,
+    `oracle-gaps/plan.mjs#stepOf`,
+  ],
+  law: {
+    statement: `For every owner file's tests, in file order with their unmutated times, and every mutant's reaching tests, the file's copies run exactly the reaching tests but calibrations (\`calibration: ...\`), each once, in a sequence of chunks: named histories before generated units (\`fixed seed N: generated\`, \`random seed: generated\`) and those before determinism units (\`determinism: ...\`), each group by its tests' coarse steps (a time under 100 ms is 0, a longer one the largest of 100 ms, 200 ms, 400 ms and so on that it reaches) with ties in file order; each chunk is the shortest next stretch of that order whose steps reach the larger of 1 s and the steps of all chunks before it, and a group's last chunk ends with the group; each chunk runs its tests in file order. When the file's own load reached the mutant's site, the file runs whole.`,
+    authority: `Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: L3 (a mutant's judges are the owner tests that reached its site in the first unmutated run), the order (L16, named histories first, 2026-12-15, and then the fastest first), and laws A to D of the L3 + order + L15 design; and, after the evidence run (2026-12-17), determinism units last and no calibration, since a calibration judges the oracle and kills no mutant, and times compared in coarse steps, so noise in a fast test's time changes no order ("the idea is to try to hit the mutants first with fast tests").`,
+    limits: `One file of up to nine tests; times from a fixed set around the 1 s first chunk. Which tests reached the site is an input (the capture's law). Whether a chunk run with no mutant reproduces the full run is the check's (check.mjs).`,
+  },
+  histories: {
+    arbitrary: sequenceArbitrary,
+    fixedSeeds: [20261217],
+    runs: 200,
+    states: [
+      `the file's load reached the site`,
+      `no test reached the site`,
+      `a test that did not reach the site`,
+      `named and generated tests`,
+      `a decoy name`,
+      `a calibration that reached the site`,
+      `a determinism unit beside a history`,
+      `three chunks or more`,
+      `a chunk whose file order is not its time order`,
+      `times that differ inside one step`,
+      `a time on a step's edge`,
+    ],
+    measured: [],
+    constructed: [
+      {
+        name: `the file's load reached the site`,
+        enters: [`the file's load reached the site`],
+        build: () => ({
+          tests: [reachingTest(`named`, 300)],
+          background: true,
+        }),
+      },
+      {
+        name: `no test reached the site`,
+        enters: [`no test reached the site`],
+        build: () => ({
+          tests: [{ ...reachingTest(`named`, 300), reaching: false }],
+          background: false,
+        }),
+      },
+      {
+        // A slow generated unit first in the file, then named histories of
+        // falling time: three chunks, the generated one last.
+        name: `named and generated tests`,
+        enters: [
+          `named and generated tests`,
+          `three chunks or more`,
+          `a chunk whose file order is not its time order`,
+          `a test that did not reach the site`,
+        ],
+        build: () => ({
+          tests: [
+            reachingTest(`generated`, 82_000),
+            reachingTest(`named`, 2500),
+            reachingTest(`named`, 999),
+            { ...reachingTest(`named`, 1), reaching: false },
+            reachingTest(`named`, 1),
+            reachingTest(`named`, 300),
+          ],
+          background: false,
+        }),
+      },
+      {
+        // A calibration and a determinism unit, each faster than the
+        // history and the generated unit: the calibration never runs, and
+        // the determinism unit runs last.
+        name: `calibration and determinism units`,
+        enters: [
+          `a calibration that reached the site`,
+          `a determinism unit beside a history`,
+          `named and generated tests`,
+        ],
+        build: () => ({
+          tests: [
+            reachingTest(`determinism`, 1),
+            reachingTest(`calibration`, 1),
+            reachingTest(`named`, 300),
+            reachingTest(`generated`, 300),
+          ],
+          background: false,
+        }),
+      },
+      {
+        name: `a time on a step's edge`,
+        enters: [`a time on a step's edge`],
+        build: () => ({
+          tests: [reachingTest(`named`, 200), reachingTest(`named`, 800)],
+          background: false,
+        }),
+      },
+      {
+        // 99 ms and 1 ms are one step (0): file order, not time, orders
+        // them, and the steps of the two 1 s tests (800 ms each) close the
+        // one chunk only with the second.
+        name: `times that differ inside one step`,
+        enters: [`times that differ inside one step`],
+        build: () => ({
+          tests: [
+            reachingTest(`named`, 99),
+            reachingTest(`named`, 1),
+            reachingTest(`named`, 1000),
+            reachingTest(`named`, 1000),
+          ],
+          background: false,
+        }),
+      },
+      {
+        name: `a decoy name`,
+        enters: [`a decoy name`],
+        build: () => ({
+          tests: [
+            reachingTest(`named`, 300),
+            reachingTest(`decoy`, 300),
+            reachingTest(`generated`, 1),
+          ],
+          background: false,
+        }),
+      },
+    ],
+  },
+  model: sequenceModel,
+  driver: guarded((h, observe) => {
+    const tests = testsOf(h)
+    observe(
+      `chunks`,
+      judgeSequence({
+        tests: tests.map(({ key, ms }) => ({ key, ms })),
+        reaching: tests.filter((t) => t.reaching).map((t) => t.key),
+        background: h.background,
+      }),
+    )
+    observe(
+      `steps`,
+      tests.map((t) => productionStep(t.ms)),
+    )
+    for (const state of sequenceReach(h)) observe(`reach`, state)
+  }),
+  check: (_h, trace, expected) =>
+    threw(SEQUENCE, trace) ??
+    differs(`chunks`, SEQUENCE, seenOf(trace)(`chunks`), expected.chunks) ??
+    differs(`steps`, SEQUENCE, seenOf(trace)(`steps`), expected.steps) ??
+    pass,
+  calibrations: [
+    {
+      // A time on a step's edge read as the step below it.
+      name: `a step's edge rounds down`,
+      history: { constructed: `a time on a step's edge` },
+      law: SEQUENCE,
+      corrupt: (trace) =>
+        trace.map((row) =>
+          row.checkpoint === `steps`
+            ? { ...row, value: row.value.map((step) => step / 2) }
+            : row,
+        ),
+    },
+    {
+      // Today's rule: every test from the first reaching one, in one copy.
+      name: `every test from the first reaching one`,
+      history: { constructed: `named and generated tests` },
+      law: SEQUENCE,
+      corrupt: (trace, h) =>
+        trace.map((row) =>
+          row.checkpoint === `chunks`
+            ? { ...row, value: [testsOf(h).map((t) => t.key)] }
+            : row,
+        ),
+    },
+    {
+      // The reaching tests in one copy, in file order: no order by time.
+      name: `the reaching tests in one copy`,
+      history: { constructed: `named and generated tests` },
+      law: SEQUENCE,
+      corrupt: (trace, h) =>
+        trace.map((row) =>
+          row.checkpoint === `chunks`
+            ? {
+                ...row,
+                value: [
+                  testsOf(h)
+                    .filter((t) => t.reaching)
+                    .map((t) => t.key),
+                ],
+              }
+            : row,
+        ),
+    },
+    {
+      // A decoy read as a generated unit: it runs last.
+      name: `a decoy runs with the generated units`,
+      history: { constructed: `a decoy name` },
+      law: SEQUENCE,
+      corrupt: (trace, h) =>
+        trace.map((row) =>
+          row.checkpoint === `chunks`
+            ? {
+                ...row,
+                value: [
+                  [testsOf(h)[0].key],
+                  [testsOf(h)[1].key],
+                  [testsOf(h)[2].key],
+                ],
+              }
+            : row,
+        ),
+    },
+    {
+      // A calibration judges, and the determinism unit runs first: the
+      // order by time alone.
+      name: `calibrations judge, by time alone`,
+      history: { constructed: `calibration and determinism units` },
+      law: SEQUENCE,
+      corrupt: (trace, h) =>
+        trace.map((row) =>
+          row.checkpoint === `chunks`
+            ? { ...row, value: [testsOf(h).map((t) => t.key)] }
+            : row,
+        ),
+    },
+    {
+      // A file whose load reached the site, judged by its tests alone.
+      name: `the load's reach ignored`,
+      history: { constructed: `the file's load reached the site` },
+      law: SEQUENCE,
+      corrupt: (trace, h) =>
+        trace.map((row) =>
+          row.checkpoint === `chunks`
+            ? { ...row, value: [[testsOf(h)[0].key]] }
+            : row,
+        ),
+    },
+  ],
+})
+
+// What a mutant's copies may spend of its limit (L15, decided by Kyle Mathews,
+// 2026-12-15: a wall clock of 10 s per mutant; 2026-12-17: its copies' run
+// time, no flag, and stored copies count as they ran).
+const LIMITED = `mutant limit`
+const STORED = [`completed`, `cut by time`, `cut by count`, `skipped`]
+const limitArbitrary = fc.record({
+  spentMs: fc.constantFrom(0, 1, 4000, 6000, 9999, 10_000, 12_000),
+  backstopMs: fc.constantFrom(500, 9000, 10_000, 3_000_000),
+  stored: fc.constantFrom(...STORED),
+  storedMs: fc.constantFrom(0, 500, 6000, 9999, 10_000),
+})
+// A stored copy as the store keeps it: its time is its run time, or the limit
+// it was cut at.
+const storedUnitOf = (h) =>
+  ({
+    completed: { seconds: h.storedMs / 1000 },
+    'cut by time': {
+      timedOut: true,
+      cause: `backstop`,
+      seconds: h.storedMs / 1000,
+    },
+    'cut by count': {
+      timedOut: true,
+      cause: `spin`,
+      seconds: h.storedMs / 1000,
+    },
+    skipped: { skipped: true, seconds: 0 },
+  })[h.stored]
+const limitModel = (h) => {
+  const left = Math.max(0, 10_000 - h.spentMs)
+  return {
+    left,
+    copyLimit: Math.min(h.backstopMs, left),
+    // A copy cut by time is reused as a cut only when no more is left than
+    // its limit; any other is reused when its time fits what is left.
+    fits:
+      h.stored === `cut by time`
+        ? left <= h.storedMs
+          ? `reuse`
+          : `rerun`
+        : h.stored !== `skipped` && h.storedMs <= left
+          ? `reuse`
+          : `rerun`,
+    spent: h.stored === `skipped` ? 0 : h.storedMs,
+  }
+}
+const limitReach = (h) => {
+  const { left, fits } = limitModel(h)
+  const states = []
+  if (left === 0) states.push(`nothing left`)
+  if (h.backstopMs < left) states.push(`a backstop under what is left`)
+  if (left > 0 && left < h.backstopMs)
+    states.push(`what is left under the backstop`)
+  states.push(
+    `a stored copy ${h.stored} that is ${fits === `reuse` ? `reused` : `run again`}`,
+  )
+  return states
+}
+
+oracleProperty({
+  id: `oracle-gaps.plan.mutant-limit`,
+  owns: [
+    `oracle-gaps/plan.mjs#leftOf`,
+    `oracle-gaps/plan.mjs#copyLimitMs`,
+    `oracle-gaps/plan.mjs#storedFits`,
+    `oracle-gaps/plan.mjs#spentBy`,
+  ],
+  law: {
+    statement: `For every mutant's spent run time, copy backstop and stored copy, its copies add up to at most 10 s of run time: what is left is 10 s less what its copies spent, and never below 0; a copy's limit is the smaller of its backstop and what is left; a copy spends its run time, a cut copy the limit it was cut at, and a skipped copy nothing; a stored copy cut by time is reused only when what is left is no more than its limit, and a stored copy that a count or a state ended or that completed only when its time fits what is left; any other runs again, a skipped one too.`,
+    authority: `L15, decided by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: every mutant's gap attempt has a wall-clock limit, 10 s by default, that overrides the test's own settings; decisions of 2026-12-17: no flag, the clock is the copies' run time, and stored copies count as they ran (law C of the L3 + order + L15 design).`,
+    limits: `Spent times, backstops and stored times from fixed sets around 10 s. Which copies a mutant runs and when a cut makes it a gap are the check's (check.mjs) and the end-to-end oracle's.`,
+  },
+  histories: {
+    arbitrary: limitArbitrary,
+    fixedSeeds: [20261217],
+    runs: 200,
+    states: [
+      `nothing left`,
+      `a backstop under what is left`,
+      `what is left under the backstop`,
+      ...STORED.flatMap((kind) => [
+        ...(kind === `skipped` ? [] : [`a stored copy ${kind} that is reused`]),
+        `a stored copy ${kind} that is run again`,
+      ]),
+    ],
+    measured: [],
+    constructed: [
+      ...STORED.filter((stored) => stored !== `skipped`).map((stored) => ({
+        name: `a stored copy ${stored} that is reused`,
+        enters: [`a stored copy ${stored} that is reused`],
+        // Cut by time at 6 s with 4 s left; else 500 ms in 6 s left.
+        build: () =>
+          stored === `cut by time`
+            ? { spentMs: 6000, backstopMs: 3_000_000, stored, storedMs: 6000 }
+            : { spentMs: 4000, backstopMs: 3_000_000, stored, storedMs: 500 },
+      })),
+      ...STORED.map((stored) => ({
+        name: `a stored copy ${stored} that is run again`,
+        enters: [
+          `a stored copy ${stored} that is run again`,
+          `what is left under the backstop`,
+        ],
+        // Cut at 500 ms with 6 s left; else 9.999 s in 6 s left; a skipped
+        // copy always.
+        build: () =>
+          stored === `cut by time`
+            ? { spentMs: 4000, backstopMs: 9000, stored, storedMs: 500 }
+            : { spentMs: 4000, backstopMs: 9000, stored, storedMs: 9999 },
+      })),
+      {
+        name: `nothing left`,
+        enters: [`nothing left`, `a stored copy completed that is run again`],
+        build: () => ({
+          spentMs: 12_000,
+          backstopMs: 500,
+          stored: `completed`,
+          storedMs: 500,
+        }),
+      },
+      {
+        name: `a backstop under what is left`,
+        enters: [`a backstop under what is left`],
+        build: () => ({
+          spentMs: 1,
+          backstopMs: 500,
+          stored: `skipped`,
+          storedMs: 0,
+        }),
+      },
+    ],
+  },
+  model: limitModel,
+  driver: guarded((h, observe) => {
+    const left = leftOf(h.spentMs)
+    observe(`left`, left)
+    observe(`copy limit`, copyLimitMs(h.backstopMs, left))
+    observe(`fits`, storedFits(storedUnitOf(h), left))
+    observe(`spent`, spentBy(storedUnitOf(h)))
+    for (const state of limitReach(h)) observe(`reach`, state)
+  }),
+  check: (_h, trace, expected) =>
+    threw(LIMITED, trace) ??
+    differs(`left`, LIMITED, seenOf(trace)(`left`), expected.left) ??
+    differs(
+      `copy limit`,
+      LIMITED,
+      seenOf(trace)(`copy limit`),
+      expected.copyLimit,
+    ) ??
+    differs(`fits`, LIMITED, seenOf(trace)(`fits`), expected.fits) ??
+    differs(`spent`, LIMITED, seenOf(trace)(`spent`), expected.spent) ??
+    pass,
+  calibrations: [
+    {
+      // No limit: a copy keeps its backstop whatever was spent.
+      name: `the backstop alone`,
+      history: { constructed: `nothing left` },
+      law: LIMITED,
+      corrupt: (trace, h) =>
+        trace.map((row) =>
+          row.checkpoint === `copy limit`
+            ? { ...row, value: h.backstopMs }
+            : row,
+        ),
+    },
+    {
+      // A cut reused under more time than it was cut at.
+      name: `a short cut reused`,
+      history: { constructed: `a stored copy cut by time that is run again` },
+      law: LIMITED,
+      corrupt: (trace) =>
+        trace.map((row) =>
+          row.checkpoint === `fits` ? { ...row, value: `reuse` } : row,
+        ),
+    },
+    {
+      // A cut copy that spends nothing.
+      name: `a cut spends nothing`,
+      history: { constructed: `a stored copy cut by time that is reused` },
+      law: LIMITED,
+      corrupt: (trace) =>
+        trace.map((row) =>
+          row.checkpoint === `spent` ? { ...row, value: 0 } : row,
+        ),
+    },
+    {
+      // What is left below zero.
+      name: `a negative remainder`,
+      history: { constructed: `nothing left` },
+      law: LIMITED,
+      corrupt: (trace) =>
+        trace.map((row) =>
+          row.checkpoint === `left` ? { ...row, value: -2000 } : row,
         ),
     },
   ],

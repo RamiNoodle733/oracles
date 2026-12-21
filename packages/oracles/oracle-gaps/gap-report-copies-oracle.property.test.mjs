@@ -868,7 +868,8 @@ oracleProperty({
 
 // A copy's kind: it runs and does not kill, kills, fails a test that is no
 // cut, spins, is cut by a failing law (or by a passing test's spin), by the
-// backstop, or by Vitest's limit; its batch skipped it; or it has no unit.
+// backstop, by its mutant's limit (L15), or by Vitest's limit; its batch
+// skipped it; or it has no unit.
 const KINDS = [
   `runs`,
   `kills`,
@@ -879,6 +880,7 @@ const KINDS = [
   `vitest limit`,
   `skipped`,
   `missing`,
+  `mutant limit`,
 ]
 // A rerun gives a unit, none, or a unit its batch skipped again.
 const RERUNS = [`runs`, `kills`, `stalls`, `missing`, `skipped`]
@@ -950,6 +952,8 @@ const unitOf = (copy, i, kind) => {
       builtIn: builtInOf(copy.builtIn, file),
     }
   if (kind === `backstop`) return { ...base, timedOut: true, cause: `backstop` }
+  if (kind === `mutant limit`)
+    return { ...base, timedOut: true, cause: `out of time` }
   if (kind === `vitest limit`)
     return {
       ...base,
@@ -998,6 +1002,7 @@ const walkModel = (h) => {
     if (
       (cut && failingAt(h, i, copy.spunBy)) ||
       kind === `backstop` ||
+      kind === `mutant limit` ||
       kind === `vitest limit`
     ) {
       counted.push(view)
@@ -1052,6 +1057,8 @@ const walkReach = (h) => {
     states.push(`the backstop ends the walk`)
   if (ended === `vitest limit` && last < kinds.length - 1)
     states.push(`Vitest's limit ends the walk`)
+  if (ended === `mutant limit` && last < kinds.length - 1)
+    states.push(`the mutant limit ends the walk`)
   if (kinds.slice(0, last).includes(`fails`))
     states.push(`a failing test is no cut`)
   if (result.overBudget) states.push(`work past the budget`)
@@ -1059,7 +1066,9 @@ const walkReach = (h) => {
   if (
     !result.overBudget &&
     result.missing === null &&
-    [`backstop`, `vitest limit`, `spin`, `stalls`].includes(kinds[last]) &&
+    [`backstop`, `mutant limit`, `vitest limit`, `spin`, `stalls`].includes(
+      kinds[last],
+    ) &&
     h.copies
       .slice(0, last + 1)
       .reduce(
@@ -1162,8 +1171,8 @@ oracleProperty({
     `oracle-gaps/plan.mjs#lawCut`,
   ],
   law: {
-    statement: `For every mutant's copies in its owner files' order, the walk counts each copy, after the count-only rule, up to and including the first that kills, that a failing law cut, or that the backstop or Vitest's limit cut; the copies' work (calls of counted, unclocked tests) adds up, and the copy whose work passes the budget counts as a work-budget cut naming its counted tests, with nothing after it; a skipped copy runs again, and a copy with no unit ends the walk as missing.`,
-    authority: `The outcome rule (register 2026-11-14, "Deterministic cuts, outcome rule"); C 2026-11-23, "Count-cut label precedence"; maintainer disposition G1 option A, the work budget (check.mjs).`,
+    statement: `For every mutant's copies in its owner files' order, the walk counts each copy, after the count-only rule, up to and including the first that kills, that a failing law cut, or that the backstop, its mutant's limit (L15) or Vitest's limit cut; the copies' work (calls of counted, unclocked tests) adds up, and the copy whose work passes the budget counts as a work-budget cut naming its counted tests, with nothing after it; a skipped copy runs again, and a copy with no unit ends the walk as missing.`,
+    authority: `The outcome rule (register 2026-11-14, "Deterministic cuts, outcome rule"); C 2026-11-23, "Count-cut label precedence"; maintainer disposition G1 option A, the work budget (check.mjs); L15, the mutant limit, decided by Kyle Mathews (GitHub KyleAMathews), 2026-12-15 and 2026-12-17: a mutant cut by it is a gap.`,
     limits: `Whether a unit's own verdicts kill is classify.mjs's law and is read here from the history. Up to five copies over three files, four tests each.`,
   },
   histories: {
@@ -1175,6 +1184,7 @@ oracleProperty({
       `a failing law's cut ends the walk`,
       `a cut by a passing test goes on`,
       `the backstop ends the walk`,
+      `the mutant limit ends the walk`,
       `Vitest's limit ends the walk`,
       `a failing test is no cut`,
       `work past the budget`,
@@ -1237,6 +1247,20 @@ oracleProperty({
         enters: [`the backstop ends the walk`],
         build: () => ({
           copies: [runs([], { kind: `backstop` }), runs([], { kind: `kills` })],
+          budget: 100,
+          work: [],
+          failing: [],
+        }),
+      },
+      {
+        // L15 (decided by Kyle Mathews, 2026-12-15 and 2026-12-17).
+        name: `the mutant limit ends the walk`,
+        enters: [`the mutant limit ends the walk`],
+        build: () => ({
+          copies: [
+            runs([], { kind: `mutant limit` }),
+            runs([], { kind: `kills` }),
+          ],
           budget: 100,
           work: [],
           failing: [],

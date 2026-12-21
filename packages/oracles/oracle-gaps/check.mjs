@@ -104,15 +104,20 @@ import {
   backstopMs,
   callBudget,
   changesNothing,
+  copyLimitMs,
   countedCopies,
   countOnly,
   cutByTime,
   firstPassFiles,
   firstPassOwners,
+  judgeSequence,
   judgingFiles,
   lawCut,
+  leftOf,
   mostCallsOf,
   sourceOwnersOf,
+  spentBy,
+  storedFits,
   valueChangesOf,
   workBudget,
 } from './plan.mjs'
@@ -1732,6 +1737,11 @@ export default async (env) => {
     const closed = new Set()
     // Each copy's start, as the first poll that reads its start row saw it.
     const startedAt = new Map()
+    // What was left of each copy's mutant limit when it started (L15,
+    // plan.mjs `leftOf`): a mutant's copies share one budget (`budget`),
+    // which each copy's run time spends once it closes.
+    const leftAt = new Map()
+    const budgetOf = (copy) => items[copies.indexOf(copy)]?.budget
     // The copies Vitest reports finished: passed, failed (a load failure too)
     // or skipped. A copy that never started is not in its state yet.
     const vitestDone = () =>
@@ -1749,9 +1759,17 @@ export default async (env) => {
       if (!existsSync(capture)) return []
       for (const line of watchdogCapture.read({ partial: true })) {
         const row = JSON.parse(line)
-        if (row.started && !startedAt.has(row.file))
+        if (row.started && !startedAt.has(row.file)) {
           startedAt.set(row.file, Date.now())
-        if (row.closed) closed.add(row.file)
+          const budget = budgetOf(row.file)
+          leftAt.set(row.file, budget ? leftOf(budget.spentMs) : Infinity)
+        }
+        if (row.closed && !closed.has(row.file)) {
+          closed.add(row.file)
+          const budget = budgetOf(row.file)
+          if (budget && startedAt.has(row.file))
+            budget.spentMs += Date.now() - startedAt.get(row.file)
+        }
         if (row.idle) {
           idle.add(row.file)
           cutRows.set(row.file, row)
@@ -1772,6 +1790,9 @@ export default async (env) => {
     // long the copy had run then.
     let cutCause
     let cutMs
+    // The limit the cut copy ran under: its backstop, or what was left of
+    // its mutant's limit, the smaller.
+    let cutLimitMs
     const beat = heartbeat()
     // Each poll counts itself, after it has read the capture (the hold in
     // capture-setup.mjs waits for two of these). The count is raised by
@@ -1805,10 +1826,23 @@ export default async (env) => {
           if (Date.now() - (spunAt.get(copy) ?? Infinity) > IDLE_MS)
             cutCause = `spin`
           else if (idle.has(copy)) cutCause = `no progress`
-          else if (Date.now() - since > items[i].limitMs) cutCause = `backstop`
+          else if (
+            Date.now() - since >
+            copyLimitMs(items[i].limitMs, leftAt.get(copy) ?? Infinity)
+          )
+            cutCause =
+              (leftAt.get(copy) ?? Infinity) < items[i].limitMs
+                ? `out of time`
+                : `backstop`
           if (cutCause !== undefined) {
             current = i
             cutMs = Date.now() - since
+            cutLimitMs = copyLimitMs(
+              items[i].limitMs,
+              leftAt.get(copy) ?? Infinity,
+            )
+            const budget = budgetOf(copy)
+            if (budget) budget.spentMs += cutMs
             return resolve(undefined)
           }
         }
@@ -1981,6 +2015,7 @@ export default async (env) => {
             ? { builtIn: cutBuiltIn, spunBy: cutBuiltIn[0].key }
             : {}),
           cutMs,
+          cutLimitMs,
         }
       }
       // Errors outside any test cannot be attributed to one copy, so the
@@ -2715,6 +2750,10 @@ export default async (env) => {
         remember(request.id, u, inputs)
         evidence.computed += 1
       }
+      // The mutants (by their limit's budget) with a copy that runs: a later
+      // copy of theirs is not looked up, since what is left of its limit is
+      // known only once the earlier one ran (L15).
+      const running = new Set()
       requests.forEach((request, i) => {
         const id = idOf(
           request.file,
@@ -2723,15 +2762,41 @@ export default async (env) => {
           request.ignore,
         )
         // A fresh request (the reuse audit's) is run, never looked up.
-        const valid = request.fresh ? undefined : lookup(id, index)
+        const found =
+          request.fresh || running.has(request.budget)
+            ? undefined
+            : lookup(id, index)
+        // A stored copy counts as it ran: it is reused only when it fits what
+        // is left of its mutant's limit (plan.mjs `storedFits`).
+        const valid =
+          found &&
+          (request.budget === undefined ||
+            storedFits(found.unit, leftOf(request.budget.spentMs)) === `reuse`)
+            ? found
+            : undefined
         if (valid) {
           evidence.reused += 1
           if (request.st) reusedFor.add(request.st)
+          if (request.budget) request.budget.spentMs += spentBy(valid.unit)
           got[i] = staleRuns ? staleRun(request, valid.unit) : valid.unit
-        } else rest.push({ ...request, i, id })
+        } else {
+          if (request.budget) running.add(request.budget)
+          rest.push({ ...request, i, id })
+        }
       })
       for (;;) {
         rest = rest.filter((r) => needed(r, got))
+        // A copy whose mutant has no time left is cut by the mutant limit
+        // without running (L15); the cut is not stored.
+        for (const r of rest)
+          if (r.budget && leftOf(r.budget.spentMs) === 0)
+            got[r.i] = {
+              file: r.file,
+              timedOut: true,
+              seconds: 0,
+              cause: `out of time`,
+            }
+        rest = rest.filter((r) => got[r.i] === undefined)
         if (rest.length === 0) break
         const batch = await batchIn(slot, rest)
         if (batch.unattributed) {
@@ -2779,7 +2844,8 @@ export default async (env) => {
           {
             file: hung.file,
             timedOut: true,
-            seconds: hung.limitMs / 1000,
+            // The limit it was cut at (plan.mjs `spentBy`).
+            seconds: (batch.cutLimitMs ?? hung.limitMs) / 1000,
             cause: batch.cause,
             earlyVerdicts: batch.earlyVerdicts,
             ...(batch.builtIn
@@ -2799,15 +2865,22 @@ export default async (env) => {
     // A request run alone in the slot's context: a copy that a batch did not
     // judge, or one whose errors outside any test cannot be attributed.
     async function runAlone(slot, r, keep = true) {
+      // What is left of its mutant's limit (L15).
+      const left = r.budget ? leftOf(r.budget.spentMs) : Infinity
       const u = await unit(slot.context, r.file, r.spec, keep, {
         label: r.label,
         mutant: r.mutant,
         select: r.select,
         stopOnKill: r.stopOnKill,
         ignore: r.ignore,
-        limitMs: r.limitMs,
+        limitMs: copyLimitMs(r.limitMs, left),
         callBudget: r.callBudget,
       })
+      if (u.timedOut && u.cause === `backstop` && left < r.limitMs) {
+        u.cause = `out of time`
+        u.seconds = left / 1000
+      }
+      if (r.budget) r.budget.spentMs += spentBy(u)
       if (u.cause === `spin`) evidence.spin += 1
       if (u.timedOut) await replace(slot)
       return u
@@ -2901,25 +2974,20 @@ export default async (env) => {
         lastSeconds.get(item.file) ??
         store.get(idOf(item.file, `unmutated:${pass}`))?.variants[0]?.unit
           ?.seconds
-      return seconds === undefined
-        ? undefined
-        : seconds * (item.checks ?? [1]).length
+      return seconds
     }
-    // One pass over the contexts: each file run unmutated, and `checks`, each
-    // a file's selection checks run as one batch. A free context takes the
-    // next item, so none waits while work does; the results keep the files'
-    // order (runPacked).
-    const runAcross = async (files, pass, checks = []) => {
+    // One pass over the contexts: each file run unmutated. A free context
+    // takes the next file, so none waits while work does; the results keep
+    // the files' order (runPacked).
+    const runAcross = async (files, pass) => {
       const done = await runPacked(
-        [...files.map((file) => ({ file })), ...checks],
+        files.map((file) => ({ file })),
         contexts.map((_, index) => index),
         // A check whose caller has gone starts no more work: each item
         // still queued ends at once, and the pass rejects.
         (item, index) => {
           stopIfGone()
-          return item.checks
-            ? checkSelections(item.checks, index)
-            : unit(contexts[index], item.file, `unmutated:${pass}`, true)
+          return unit(contexts[index], item.file, `unmutated:${pass}`, true)
         },
         expectedSeconds(pass),
       )
@@ -3145,19 +3213,15 @@ export default async (env) => {
         for (const key of [...first.rows.keys()])
           if (fileOf(key) === file) first.rows.delete(key)
       }
-    // The tests of a file that a mutant must run: every test from the first
-    // one that reached its site. A later test can see the mutant through
-    // state that a reaching test changed, so only the tests before the
-    // first reaching one are left out, and only when running the rest with
-    // no mutant active reproduces what they recorded when the whole file
-    // ran: a later test can depend on state that a left-out test set. Reach
-    // comes from the first pass alone, so every mutant's selections are
-    // known before the second, and their checks run beside it, on the
-    // contexts it leaves idle.
-    // A test left out of judging (a failing law, a nondeterministic test)
-    // still runs in its file's copies, as any test after the first reaching
-    // one does, so a count cut it causes is a gap (maintainer decision "An
-    // excluded test still runs", 2026-11-23).
+    // A mutant's copies of an owner file run only the tests that reached its
+    // site in the first pass, named histories before generated units and the
+    // fastest first, in chunks (plan.mjs `judgeSequence`; L3 and the order,
+    // decisions by Kyle Mathews, 2026-12-17). A kill by a chunk stands only
+    // when the chunk, run with no mutant active, reproduces what its tests
+    // recorded when the whole file ran: a test can depend on state that a
+    // left-out test set. Otherwise the mutant runs again by the earlier
+    // rule: every test from the first one that reached its site, when those
+    // reproduce, or else the whole file.
     const selectionOf = (file, keys) => {
       if (keys.some((k) => k === `${file} > (background)`)) return null
       const all = [...first.rows.keys()].filter(
@@ -3186,63 +3250,63 @@ export default async (env) => {
         )
       )
     }
-    const selectionChecks = new Map()
-    const planned = new Map()
-    const reach = baselineOf(first.rows, first.rows)
-    for (const mutant of queue) {
-      const owners = ownersOf(mutant)
-      if (owners.size === 0) continue
-      const { oracleKeys, oracleTargets } = targetsOf(
-        mutant,
-        reach,
-        owners,
-        oracleFiles,
-      )
-      for (const file of oracleTargets) {
-        const selection = selectionOf(file, oracleKeys)
-        if (selection)
-          planned.set(selectionId(file, selection), { file, selection })
-      }
-    }
-    // The selection checks, one batch for each file's, run beside the second
-    // pass's files.
-    const checksOf = new Map()
-    for (const [id, item] of planned)
-      checksOf.set(item.file, [
-        ...(checksOf.get(item.file) ?? []),
-        { id, ...item },
-      ])
-    const checkSelections = async (checks, index) => {
-      const runs = await unitsBatch(
-        { context: contexts[index], index },
-        checks.map(({ file, selection }) => ({
-          file,
-          spec: `selected`,
-          mutant: null,
-          select: selection,
-          limitMs: limitFor(file),
-          stopOnKill: false,
-        })),
-      )
-      checks.forEach(({ id, selection }, i) =>
-        selectionChecks.set(
+    const selectionRuns = new Map()
+    // A selection of a file run once with no mutant active, however many
+    // mutants ask.
+    const selectionRun = (slot, file, selection) => {
+      const id = selectionId(file, selection)
+      if (!selectionRuns.has(id))
+        selectionRuns.set(
           id,
-          Promise.resolve(reproduces(selection, runs[i])),
-        ),
+          (async () => {
+            const run = await unit(slot.context, file, `selected`, true, {
+              select: selection,
+              limitMs: limitFor(file),
+            })
+            if (run.timedOut) await replace(slot)
+            return run
+          })(),
+        )
+      return selectionRuns.get(id)
+    }
+    // Whether the earlier rule's selection reproduces its first-pass records:
+    // it judges survivors too, whose work and observations it compares.
+    const checkedSelection = async (slot, file, selection) =>
+      reproduces(selection, await selectionRun(slot, file, selection))
+    // Whether a chunk's kill stands: the chunk's tests pass, run alone with
+    // no mutant active, so the kill is the mutant's and not a left-out
+    // test's missing setup (decision by Kyle Mathews, 2026-12-17). Their
+    // work may differ from the full run's (a cache that an earlier test warmed),
+    // which judges no kill here.
+    const confirmsKill = async (slot, file, selection) => {
+      const run = await selectionRun(slot, file, selection)
+      return (
+        !run.timedOut &&
+        outcomeOf([run], new Set([...first.failing.values()].flat()))
+          .outcome === `survived`
       )
     }
+    // Each file's tests in file order, with their unmutated times.
+    const testsIn = new Map()
+    for (const [key, row] of first.rows)
+      if (!row.background) {
+        const file = fileOf(key)
+        if (!testsIn.has(file)) testsIn.set(file, [])
+        testsIn.get(file).push({ key, ms: row.ms ?? 0 })
+      }
+    // A mutant's copies of one file: its reaching tests in chunks, or the
+    // whole file (a null selection) when the file's load reached its site.
+    const sequenceOf = (file, keys) =>
+      judgeSequence({
+        tests: testsIn.get(file) ?? [],
+        reaching: keys.filter((key) => fileOf(key) === file),
+        background: keys.includes(`${file} > (background)`),
+      }) ?? [null]
     // With --no-mutants there is nothing to judge, so no second observation.
     const second = options.noMutants
       ? { ...first, seconds: 0 }
-      : await runAcross(
-          files,
-          2,
-          [...checksOf.entries()].map(([file, checks]) => ({ file, checks })),
-        )
-    endPhase(`unmutated pass 2`, {
-      files: files.length,
-      selections: planned.size,
-    })
+      : await runAcross(files, 2)
+    endPhase(`unmutated pass 2`, { files: files.length })
     const baseline = baselineOf(
       first.rows,
       second.rows,
@@ -3293,25 +3357,12 @@ export default async (env) => {
     // Results are appended as they finish, so a stopped survey keeps them.
     const partial = join(options.out, `results.jsonl`)
     rmSync(partial, { force: true })
-    // A selection no plan foresaw (the ordinary tier's) is checked when a
-    // mutant first asks for it, once even when several contexts ask at once.
+    // The earlier rule's selection of a file, when it reproduces (the
+    // fallback of a kill whose chunk does not).
     const selectionFor = async (slot, file, keys) => {
       const selection = selectionOf(file, keys)
       if (!selection) return null
-      const id = selectionId(file, selection)
-      if (!selectionChecks.has(id))
-        selectionChecks.set(
-          id,
-          (async () => {
-            const run = await unit(slot.context, file, `selected`, true, {
-              select: selection,
-              limitMs: limitFor(file),
-            })
-            if (run.timedOut) await replace(slot)
-            return reproduces(selection, run)
-          })(),
-        )
-      return (await selectionChecks.get(id)) ? selection : null
+      return (await checkedSelection(slot, file, selection)) ? selection : null
     }
     // Mutants run in groups per context, all in one batch: each undecided
     // mutant's owner files, file by file, so every mutant's first file runs
@@ -3334,12 +3385,30 @@ export default async (env) => {
         `killed`
     const runOwners = async (slot, states, filesOf, keysOf) => {
       const active = states.filter((st) => !st.done)
+      // Each mutant's copies in order: for each of its files, its chunks
+      // (`sequenceOf`), or after a kill its chunk did not confirm, one copy
+      // of each file by the earlier rule (`selectionFor`). A mutant's copies
+      // share its limit (L15), one for each tier.
+      const steps = new Map()
+      for (const st of active) {
+        st.budget ??= { spentMs: 0 }
+        const keys = keysOf(st)
+        const mine = []
+        for (const file of filesOf(st))
+          if (st.legacy)
+            mine.push({ file, select: await selectionFor(slot, file, keys) })
+          else
+            for (const select of sequenceOf(file, keys))
+              mine.push({ file, select })
+        steps.set(st, mine)
+      }
       const requests = []
-      const depth = Math.max(0, ...active.map((st) => filesOf(st).length))
+      const depth = Math.max(0, ...active.map((st) => steps.get(st).length))
       for (let position = 0; position < depth; position += 1)
         for (const st of active) {
-          const file = filesOf(st)[position]
-          if (file === undefined) continue
+          const step = steps.get(st)[position]
+          if (step === undefined) continue
+          const { file, select } = step
           requests.push({
             st,
             label: st.mutant.id,
@@ -3347,7 +3416,8 @@ export default async (env) => {
             file,
             spec: `mutant:${st.mutant.number}`,
             mutant: st.mutant.number,
-            select: await selectionFor(slot, file, keysOf(st)),
+            select,
+            budget: st.budget,
             limitMs: limitFor(file),
             // Idle by state, per copy: the test's own I/O keeps it busy.
             idleMs: IDLE_MS,
@@ -3360,14 +3430,15 @@ export default async (env) => {
             fresh: st.fresh === true,
           })
         }
-      // A request is needed until one of its mutant's earlier files kills.
+      // A request is needed until one of its mutant's earlier copies kills
+      // or is cut by a clock, which ends its copies (plan.mjs `cutByTime`).
       const killedBefore = (request, got) =>
         requests.some(
           (other, i) =>
             other.st === request.st &&
             other.position < request.position &&
             got[i] !== undefined &&
-            kills(got[i]),
+            (kills(got[i]) || cutByTime(got[i])),
         )
       const got = await unitsBatch(
         slot,
@@ -3376,6 +3447,7 @@ export default async (env) => {
       )
       // Each mutant's copies that count, in its files' order (plan.mjs
       // `countedCopies`): a copy its batch skipped runs again here.
+      const again = []
       for (const st of active) {
         const mine = requests.flatMap((request, i) =>
           request.st === st ? [i] : [],
@@ -3396,9 +3468,61 @@ export default async (env) => {
             `${st.mutant.id}: ${relative(requests[mine[counted.missing]].file)} has no unit and no earlier kill`,
           )
         if (counted.overBudget) evidence.budget += 1
+        const last = counted.units.length - 1
+        const ending = last < 0 ? undefined : requests[mine[last]]
+        // A chunk's kill stands when the chunk reproduces with no mutant
+        // active; otherwise the mutant runs again by the earlier rule.
+        if (
+          !counted.overBudget &&
+          ending?.select &&
+          !st.legacy &&
+          kills(counted.units[last]) &&
+          !(await confirmsKill(slot, ending.file, ending.select))
+        ) {
+          st.legacy = true
+          again.push(st)
+          continue
+        }
+        // A mutant its limit cut: how many of its reaching tests the copies
+        // before the cut ran, and the first test of the copy it cut.
+        if (counted.units[last]?.cause === `out of time`) {
+          const reaching = keysOf(st).filter(
+            (key) => !key.endsWith(` > (background)`),
+          )
+          const ran = mine
+            .slice(0, last)
+            .reduce(
+              (sum, i) =>
+                sum +
+                (requests[i].select?.length ??
+                  (testsIn.get(requests[i].file) ?? []).length),
+              0,
+            )
+          const next = ending.select?.[0] ?? testsIn.get(ending.file)?.[0]?.key
+          // The next test's file and names, which summary.md's command
+          // replays with no mutant, to time it (decision by Kyle Mathews,
+          // 2026-12-18). A name that holds ` > ` splits in two, and the
+          // replay pattern still selects it: it joins names by either join.
+          const names =
+            next === undefined
+              ? undefined
+              : next.slice(fileOf(next).length + ` > `.length).split(` > `)
+          st.cut = {
+            ran: Math.min(ran, reaching.length),
+            of: reaching.length,
+            next:
+              next === undefined
+                ? relative(ending.file)
+                : `${relative(fileOf(next))} > ${names.join(` > `)}`,
+            ...(next === undefined
+              ? {}
+              : { file: relative(fileOf(next)), names }),
+          }
+        }
         st.units.push(...counted.units)
         st.done = true
       }
+      if (again.length > 0) await runOwners(slot, again, filesOf, keysOf)
     }
     async function evaluateGroup(group, slot) {
       const evaluated = Date.now()
@@ -3440,6 +3564,8 @@ export default async (env) => {
         ...st.mutant,
         oracleFiles: st.targets.oracleTargets,
         ordinaryFiles: st.targets.testTargets,
+        // A mutant its limit cut (L15): how far its copies got.
+        ...(st.cut ? { cut: st.cut } : {}),
         ...blockedOr(
           judgeMutant(st.mutant, {
             owners: st.owners,
@@ -3472,6 +3598,10 @@ export default async (env) => {
           done: false,
           fresh: true,
           stored: st,
+          // Its own limit, and the chunks again.
+          budget: undefined,
+          legacy: false,
+          cut: undefined,
         }))
         await runOwners(
           slot,
@@ -3493,7 +3623,17 @@ export default async (env) => {
       const ordinary = []
       for (const st of states)
         if (needsOrdinary(st.result, st.targets))
-          ordinary.push({ ...st, units: [], done: false, ordinary: true })
+          // The ordinary tier has its own limit (L15, decision by Kyle
+          // Mathews, 2026-12-17).
+          ordinary.push({
+            ...st,
+            units: [],
+            done: false,
+            ordinary: true,
+            budget: undefined,
+            legacy: false,
+            cut: undefined,
+          })
       await runOwners(
         slot,
         ordinary,

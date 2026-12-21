@@ -159,12 +159,14 @@ export const changesNothing = (
   ) && oracleKeys.every((key) => !nondeterministic.has(key))
 
 /**
- * A copy cut by a clock: the backstop, or Vitest's own test limit. It is
+ * A copy cut by a clock: the backstop, its mutant's limit (L15), or Vitest's
+ * own test limit. It is
  * never charged, and it ends the mutant's copies (deterministic cuts, the
  * outcome rule, 2026-11-14).
  */
 export const cutByTime = (unit) =>
   unit.cause === `backstop` ||
+  unit.cause === `out of time` ||
   (unit.tests ?? []).some(
     (test) => test.state === `failed` && /Test timed out/.test(test.message),
   )
@@ -247,3 +249,119 @@ export async function countedCopies(
   }
   return { units, overBudget: false }
 }
+
+// A unit of a generated source's campaign that runs its generated histories
+// (oracle-property.ts): `fixed seed N: generated` or `random seed: generated`.
+const GENERATED = /(?:^| > )(?:fixed seed \d+|random seed): generated$/
+
+/** Whether a test key names a generated unit, not a named history (L16). */
+export const isGenerated = (key) => GENERATED.test(key)
+
+// A property's calibration, which judges its oracle and kills no mutant, and
+// its determinism unit, which runs a history twice (oracle-property.ts).
+const CALIBRATION = /(?:^| > )calibration: /
+const DETERMINISM = /(?:^| > )determinism: /
+
+// The time of a mutant's first chunk of tests, in ms (L3, 2026-12-17).
+export const FIRST_CHUNK_MS = 1_000
+
+/**
+ * A test time's coarse step, in ms: under 100 ms it is 0, and a longer time
+ * is the largest of 100, 200, 400, ... that it reaches, so noise in a fast
+ * test's time orders nothing (decision by Kyle Mathews, 2026-12-17).
+ */
+export const stepOf = (ms) => {
+  if (!(ms >= 100)) return 0
+  let step = 100
+  while (step * 2 <= ms) step *= 2
+  return step
+}
+
+/**
+ * The tests of one owner file that a mutant's copies run, as a sequence of
+ * chunks, one copy each (L3 and the order, decisions by Kyle Mathews,
+ * 2026-12-17): named histories, then generated units, then determinism
+ * units, each fastest first by its time's coarse step (`stepOf`), ties in
+ * file order; calibrations never run. `tests` are the file's tests in file order, each with its
+ * key and its unmutated time (`ms`); `reaching` the keys of the tests that
+ * reached the mutant's site; `background` whether the file's own load did.
+ * Null runs the whole file.
+ */
+export function judgeSequence({ tests, reaching, background }) {
+  if (background) return null
+  const reached = new Set(reaching)
+  const indexed = tests
+    .map((test, index) => ({ key: test.key, ms: stepOf(test.ms), index }))
+    .filter((test) => reached.has(test.key))
+  const byTime = (x, y) => x.ms - y.ms || x.index - y.index
+  const chunks = []
+  // The time of every chunk so far: a later chunk runs at least as long.
+  let before = 0
+  // A calibration never judges; a determinism unit judges last (decision by
+  // Kyle Mathews, 2026-12-17, after the evidence run). A key is of one kind,
+  // the first that its name matches.
+  const kindOf = (key) =>
+    CALIBRATION.test(key)
+      ? `calibration`
+      : DETERMINISM.test(key)
+        ? `determinism`
+        : isGenerated(key)
+          ? `generated`
+          : `named`
+  for (const group of [`named`, `generated`, `determinism`].map((kind) =>
+    indexed.filter((test) => kindOf(test.key) === kind),
+  )) {
+    let chunk = []
+    let time = 0
+    for (const test of group.sort(byTime)) {
+      chunk.push(test)
+      time += test.ms
+      if (time >= Math.max(FIRST_CHUNK_MS, before)) {
+        chunks.push(chunk)
+        before += time
+        chunk = []
+        time = 0
+      }
+    }
+    if (chunk.length > 0) {
+      chunks.push(chunk)
+      before += time
+    }
+  }
+  // Vitest runs a file's selected tests in file order.
+  return chunks.map((chunk) =>
+    chunk.sort((x, y) => x.index - y.index).map((test) => test.key),
+  )
+}
+
+// A mutant's limit, in ms of its copies' run time (L15, decided by Kyle
+// Mathews, 2026-12-15 and 2026-12-17).
+export const MUTANT_LIMIT_MS = 10_000
+
+/** What is left of a mutant's limit once its copies spent `spentMs`. */
+export const leftOf = (spentMs, limitMs = MUTANT_LIMIT_MS) =>
+  Math.max(0, limitMs - spentMs)
+
+/** A copy's limit: the smaller of its backstop and what is left. */
+export const copyLimitMs = (backstop, leftMs) => Math.min(backstop, leftMs)
+
+/**
+ * Whether a stored copy is reused under what is left of its mutant's limit
+ * (`reuse`), or runs again (`rerun`): a copy cut by time is the cut it was
+ * only when no more is left than its limit; any other copy is reused when
+ * its time fits what is left. A skipped copy runs again.
+ */
+export const storedFits = (unit, leftMs) => {
+  if (unit.skipped) return `rerun`
+  const ms = spentBy(unit)
+  if (cutByTime(unit)) return leftMs <= ms ? `reuse` : `rerun`
+  return ms <= leftMs ? `reuse` : `rerun`
+}
+
+/**
+ * The run time a copy spends of its mutant's limit, in ms: its run time, for
+ * a cut copy the limit it was cut at (its `seconds`), and none for a skipped
+ * copy.
+ */
+export const spentBy = (unit) =>
+  unit.skipped ? 0 : Math.round((unit.seconds ?? 0) * 1000)
