@@ -31,6 +31,20 @@ them first, as `oracles-explore` does, and stop for approval. Exploration and
 review stay in the conversation, never in the oracle file. The file is
 written with its law block and its code together.
 
+Before asking for a decision, check the existing promise. Probe a case
+where the possible answers change what a caller sees. If the developer
+questions an assumption, test it first. Then explain the promise on that
+case, even when it looks clear to you: an ordinary use next to the case
+the law decides, and what changes for the caller. Ask what they make of
+it. If the choice is easier
+to see by changing that assumption, consider a
+[Bret Victor–style visual explanation](../../docs/instruments/visual-explanation.md).
+Ask for the decision in a later message, after they reply, unless an
+earlier reply already showed that they understand this consequence; then
+ask now, and name that exchange. If they keep
+asking about the promise, or their reply shows that the explanation
+missed, load `oracles-explain` and follow it.
+
 **Decide whether the developer must approve.**
 
 - **Strengthening an adopted law** (a missing history, observation, driver
@@ -40,14 +54,17 @@ written with its law block and its code together.
   checkpoint, or `limits` is a law change.
 - **Changing a law** (its promise, domain, checkpoint, assumptions, or the
   freedoms it allows) needs a law delta. Show the developer the old and the new
-  law, with the probe or result that shows why. Stop for their review, then
+  law, with the probe or result that shows why, on a caller's example.
+  Wait for their reply, and ask for the decision as above. On approval,
   rewrite the law block in the same change.
 - **A new law, or missing or contradictory authority,** needs the developer's
   approval of that potential law. An analogy to another documented rule is
   not authority.
-- **The developer's answer to an open question is its review.** Rewrite the law
-  block in the same step, and continue. A change the developer did not ask for
-  (you found that a law is wrong) needs the delta and a stop.
+- **An explicit decision on a potential law counts as its review.**
+  A prediction or a request to investigate leaves the promise open.
+  On approval, update the law block in the same step and continue. If the
+  developer does not maintain the repository, its maintainers confirm the
+  law when they review the pull request.
 - **The task already approved these laws?** Do not ask again. An approved
   potential law is an adopted law.
 
@@ -64,8 +81,8 @@ list when you propose the laws, again when the developer adds or splits a
 law, and again after each gap check:
 
 - there are more than five laws for one boundary (adopted, observed, and
-  open ones all count; an open question that the oracle file states only as
-  a limit is not a law)
+  open ones all count, even when the oracle file states them as limits; an
+  open question with no rule is not a law)
 - a law has no new case that it predicts
 - the model has more than one branch per law
 - the work changes or simplifies an existing model

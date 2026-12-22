@@ -14,6 +14,9 @@ reasoning step or a fixed workflow.
 | Should these laws or concepts be merged, split, replaced, or removed?                     | [Law restructuring](law-restructuring.md) | An alternative organization and a check of what it preserves or loses.                                                                |
 | Is this model the smallest one that keeps the law, and what does a simplification change? | [Design grammar](design-grammar.md)       | Parts with jobs and witnesses, open rule conflicts, a reduced model, and a two-way comparison for each simplification.                |
 
+When the developer has to reconstruct a relationship from a trace, see
+[Visual explanation](visual-explanation.md).
+
 These are reasoning aids, not additional oracle conformance requirements. The
 [checklist](../oracle-checklist.md) owns testing requirements. Use the
 [glossary](../glossary.md) and the relevant architecture and contract sources.

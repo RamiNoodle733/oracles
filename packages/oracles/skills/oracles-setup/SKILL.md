@@ -291,7 +291,7 @@ On an upgrade, replace everything between the markers and keep the rest
 of the file.
 
 ```md
-<!-- BEGIN @tanstack/oracles (template 7) -->
+<!-- BEGIN @tanstack/oracles (template 8) -->
 
 ## Oracle tests
 
@@ -363,6 +363,10 @@ watch --log <path> --pid <n>`, which blocks until a line to act on
 - Before you act on review findings, read
   `node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md` in
   full.
+- When the developer keeps asking about a promise, is surprised by a
+  result, or types `/oracles-explain`, read
+  `node_modules/@tanstack/oracles/skills/oracles-explain/SKILL.md` in full
+  and follow it.
 - Lint each oracle file and each changed production file after you edit it.
   Fix every report. Do not disable a rule.
 - Typecheck each oracle file after you edit it (Vitest strips types without
@@ -406,7 +410,7 @@ choices. They can pick more than one.
 
 Write a pointer skill as `<directory>/<name>/SKILL.md` for each of
 `oracles-explore`, `oracles-design`, `oracles-review`,
-`oracles-evaluate-review`, and `oracles-setup`.
+`oracles-evaluate-review`, `oracles-explain`, and `oracles-setup`.
 
 Before you write repository pointers, check that git does not ignore their
 directories (`git check-ignore .claude/skills .agents/skills`). If one is
