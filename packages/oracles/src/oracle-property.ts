@@ -811,6 +811,9 @@ declare global {
   // unit then stops at its first failure and does not shrink (maintainer
   // decision, 2026-12-18).
   var __oracleFirstFailure: boolean | undefined
+  // Installed by the gap report's test setup, absent otherwise. Its clock
+  // wrappers call it on each read of the real clock or real timers.
+  var __oracleGapsClock: (() => void) | undefined
 }
 
 /** The probe calls one history made: which probes it reached and which it entered. */
@@ -1135,15 +1138,24 @@ export function useOracleClock({
   // counting wrappers below in place.
   const realTimeout = globalThis.setTimeout
   const realInterval = globalThis.setInterval
-  vi.useFakeTimers({
-    toFake: [
-      `setTimeout`,
-      `clearTimeout`,
-      `setInterval`,
-      `clearInterval`,
-      `Date`,
-    ],
-  })
+  // Installing the fake timers probes the real `setTimeout` once. That probe
+  // is not the test's read of the clock, so the gap check must not count it:
+  // a test it counted would be clocked, and its work would not be judged.
+  const onClockRead = globalThis.__oracleGapsClock
+  globalThis.__oracleGapsClock = undefined
+  try {
+    vi.useFakeTimers({
+      toFake: [
+        `setTimeout`,
+        `clearTimeout`,
+        `setInterval`,
+        `clearInterval`,
+        `Date`,
+      ],
+    })
+  } finally {
+    globalThis.__oracleGapsClock = onClockRead
+  }
   let fired = 0
   const counted =
     <TArgs extends Array<unknown>>(callback: (...args: TArgs) => void) =>
